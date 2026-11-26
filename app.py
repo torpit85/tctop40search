@@ -1046,7 +1046,15 @@ ANALYTICS_SECTIONS = [
     "Longevity",
     "Artists",
     "Years & Eras",
+    "No. 1 Leadership Patterns",
     "Records & Outliers",
+]
+
+YEAR_TYPE_WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+YEAR_TYPE_LABELS = [
+    f"{kind} year starting {weekday}"
+    for kind in ["Common", "Leap"]
+    for weekday in YEAR_TYPE_WEEKDAYS
 ]
 
 
@@ -5463,6 +5471,392 @@ def _render_artists(pkg: dict[str, pd.DataFrame], top_n: int, artist_view: str) 
             st.line_chart(presence.set_index("chart_date")[["entries_on_chart"]], width="stretch")
 
 
+@st.cache_data(show_spinner=False, ttl=CACHE_TTL_SECONDS, max_entries=CACHE_MAX_ENTRIES)
+def load_num1_leadership_history() -> pd.DataFrame:
+    """Return the chronological #1 sequence and flag each change of leadership.
+
+    Song identity uses the canonical song key already established by the analytics
+    loader, falling back to normalized title + full artist where necessary.
+    """
+    chart = load_analytics_base()
+    columns = [
+        "chart_date", "title", "artist", "song_key", "previous_title",
+        "previous_artist", "previous_song_key", "has_previous_chart",
+        "is_leadership_change", "year", "month", "day", "year_type",
+    ]
+    if chart.empty:
+        return pd.DataFrame(columns=columns)
+
+    leaders = chart.loc[
+        pd.to_numeric(chart["position"], errors="coerce").eq(1),
+        ["entry_id", "chart_week_id", "chart_date", "title", "artist", "song_key"],
+    ].copy()
+    if leaders.empty:
+        return pd.DataFrame(columns=columns)
+
+    leaders["chart_date"] = pd.to_datetime(leaders["chart_date"], errors="coerce")
+    leaders = leaders.dropna(subset=["chart_date", "song_key"]).sort_values(
+        ["chart_date", "chart_week_id", "entry_id"]
+    ).reset_index(drop=True)
+
+    leaders["previous_title"] = leaders["title"].shift(1)
+    leaders["previous_artist"] = leaders["artist"].shift(1)
+    leaders["previous_song_key"] = leaders["song_key"].shift(1)
+    leaders["has_previous_chart"] = leaders["previous_song_key"].notna()
+    leaders["is_leadership_change"] = (
+        leaders["has_previous_chart"]
+        & leaders["song_key"].ne(leaders["previous_song_key"])
+    )
+    leaders["year"] = leaders["chart_date"].dt.year.astype(int)
+    leaders["month"] = leaders["chart_date"].dt.month.astype(int)
+    leaders["day"] = leaders["chart_date"].dt.day.astype(int)
+
+    def _year_type_label(year_value: object) -> str:
+        year_int = int(year_value)
+        first_day = dt.date(year_int, 1, 1)
+        kind = "Leap" if (year_int % 4 == 0 and (year_int % 100 != 0 or year_int % 400 == 0)) else "Common"
+        return f"{kind} year starting {first_day.strftime('%A')}"
+
+    leaders["year_type"] = leaders["year"].map(_year_type_label)
+    return leaders[columns].reset_index(drop=True)
+
+
+def _num1_ordinal(day: int) -> str:
+    if 10 <= day % 100 <= 20:
+        suffix = "th"
+    else:
+        suffix = {1: "st", 2: "nd", 3: "rd"}.get(day % 10, "th")
+    return f"{day}{suffix}"
+
+
+def _num1_heatmap_color(value: float, maximum: float) -> tuple[str, str]:
+    """Return a theme-independent pale-to-deep-purple heatmap color pair."""
+    low = (245, 241, 249)
+    high = (77, 48, 100)
+    ratio = 0.0 if maximum <= 0 else max(0.0, min(1.0, float(value) / maximum))
+    rgb = tuple(round(a + (b - a) * ratio) for a, b in zip(low, high))
+    background = "#" + "".join(f"{channel:02x}" for channel in rgb)
+    foreground = "#ffffff" if ratio >= 0.58 else "#241a2d"
+    return background, foreground
+
+
+def _render_num1_heatmap_grid(cells: list[dict[str, object]], columns: int = 7) -> None:
+    """Render compact responsive heatmap cards with no external chart dependency."""
+    numeric_values = [
+        float(cell["value"])
+        for cell in cells
+        if cell.get("value") is not None and pd.notna(cell.get("value"))
+    ]
+    maximum = max(numeric_values, default=0.0)
+    parts = [
+        f'<div style="display:grid;grid-template-columns:repeat({int(columns)},minmax(0,1fr));gap:0.55rem;width:100%;">'
+    ]
+    for cell in cells:
+        label = html.escape(str(cell.get("label", "")))
+        detail = html.escape(str(cell.get("detail", "")))
+        value = cell.get("value")
+        value_text = html.escape(str(cell.get("value_text", "—")))
+        title = html.escape(str(cell.get("title", f"{label}: {value_text}. {detail}")), quote=True)
+        if value is None or pd.isna(value):
+            background, foreground = "#eeeeef", "#66636a"
+        else:
+            background, foreground = _num1_heatmap_color(float(value), maximum)
+        parts.append(
+            '<div title="{title}" style="min-width:0;min-height:88px;box-sizing:border-box;'
+            'border:1px solid rgba(110,100,120,0.22);border-radius:9px;padding:0.55rem 0.5rem;'
+            'background:{background};color:{foreground};display:flex;flex-direction:column;'
+            'justify-content:space-between;overflow-wrap:anywhere;">'
+            '<div style="font-size:0.73rem;line-height:1.2;font-weight:600;opacity:0.9;">{label}</div>'
+            '<div style="font-size:1.28rem;line-height:1.2;font-weight:700;margin:0.18rem 0;">{value}</div>'
+            '<div style="font-size:0.66rem;line-height:1.2;opacity:0.88;">{detail}</div>'
+            '</div>'.format(
+                title=title, background=background, foreground=foreground,
+                label=label, value=value_text, detail=detail,
+            )
+        )
+    parts.append("</div>")
+    st.markdown("".join(parts), unsafe_allow_html=True)
+
+
+def _num1_change_display(changes: pd.DataFrame) -> pd.DataFrame:
+    if changes.empty:
+        return pd.DataFrame(columns=["Chart date", "Previous #1", "New #1"])
+    out = changes.sort_values("chart_date").copy()
+    out["Chart date"] = pd.to_datetime(out["chart_date"]).dt.strftime("%Y-%m-%d")
+    out["Previous #1"] = out.apply(
+        lambda row: f"{row['previous_title']} — {row['previous_artist']}", axis=1
+    )
+    out["New #1"] = out.apply(
+        lambda row: f"{row['title']} — {row['artist']}", axis=1
+    )
+    return out[["Chart date", "Previous #1", "New #1"]]
+
+
+def _render_num1_leadership_patterns(
+    start_date: dt.date,
+    end_date: dt.date,
+    show_heatmaps: bool = True,
+) -> None:
+    st.markdown("### No. 1 Leadership Patterns")
+    st.caption(
+        "Counts every weekly change in the song occupying #1. A returning former #1 counts again "
+        "when it takes the position back. The first chart in the database is excluded because "
+        "there is no preceding chart for comparison."
+    )
+    st.caption(
+        "The selected date range filters the change dates, but each chart is compared with the "
+        "immediately preceding chart in the complete history. Re-entry and minimum-weeks filters "
+        "do not apply to this analysis."
+    )
+
+    history = load_num1_leadership_history()
+    if history.empty:
+        st.info("No #1 chart history is available in the database.")
+        return
+
+    in_range = history.loc[
+        history["chart_date"].dt.date.between(start_date, end_date)
+    ].copy()
+    transitions = in_range.loc[in_range["has_previous_chart"]].copy()
+    changes = in_range.loc[in_range["is_leadership_change"]].copy()
+    total_changes = int(len(changes))
+    total_transitions = int(len(transitions))
+    change_rate = (total_changes / total_transitions * 100.0) if total_transitions else 0.0
+
+    day_counts = (
+        changes.groupby("day").size().reindex(range(1, 32), fill_value=0).astype(int)
+    )
+    month_counts = (
+        changes.groupby("month").size().reindex(range(1, 13), fill_value=0).astype(int)
+    )
+    most_active_day = int(day_counts.idxmax()) if total_changes else None
+    most_active_month = int(month_counts.idxmax()) if total_changes else None
+    month_names = [
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December",
+    ]
+
+    render_kpis([
+        ("#1 changes", f"{total_changes:,}"),
+        ("Chart-to-chart comparisons", f"{total_transitions:,}"),
+        ("Leadership change rate", f"{change_rate:.1f}%"),
+        ("Most active date", f"{_num1_ordinal(most_active_day)} ({int(day_counts.loc[most_active_day])})" if most_active_day else "—"),
+        ("Most active month", f"{month_names[most_active_month - 1]} ({int(month_counts.loc[most_active_month])})" if most_active_month else "—"),
+    ])
+
+    date_tab, month_tab, year_type_tab = st.tabs(
+        ["Calendar date (1–31)", "Month (January–December)", "Gregorian year type"]
+    )
+
+    with date_tab:
+        st.markdown("**No. 1 changes by day of the month**")
+        if show_heatmaps:
+            day_cells = [
+                {
+                    "label": _num1_ordinal(day),
+                    "value": int(day_counts.loc[day]),
+                    "value_text": f"{int(day_counts.loc[day])}",
+                    "detail": "leadership changes",
+                }
+                for day in range(1, 32)
+            ]
+            _render_num1_heatmap_grid(day_cells, columns=7)
+            st.caption("Cells run sequentially from the 1st through the 31st; columns do not represent weekdays.")
+        else:
+            st.info("Turn on 'Load charts' above to display the heatmap.")
+
+        day_options = list(range(1, 32))
+        day_default = (most_active_day - 1) if most_active_day else 0
+        selected_day = st.selectbox(
+            "Show every leadership change that occurred on this calendar date",
+            day_options,
+            index=day_default,
+            format_func=_num1_ordinal,
+            key="num1_leadership_selected_day",
+        )
+        day_events = changes.loc[changes["day"].eq(selected_day)]
+        st.write(f"{len(day_events):,} change(s) on the {_num1_ordinal(selected_day)} across the selected period.")
+        if day_events.empty:
+            st.info("No No. 1 changes occurred on this calendar date in the selected period.")
+        else:
+            st.dataframe(_num1_change_display(day_events), width="stretch", hide_index=True)
+
+    with month_tab:
+        st.markdown("**No. 1 changes by calendar month**")
+        if show_heatmaps:
+            month_cells = [
+                {
+                    "label": month_names[month - 1],
+                    "value": int(month_counts.loc[month]),
+                    "value_text": f"{int(month_counts.loc[month])}",
+                    "detail": "leadership changes",
+                }
+                for month in range(1, 13)
+            ]
+            _render_num1_heatmap_grid(month_cells, columns=4)
+        else:
+            st.info("Turn on 'Load charts' above to display the heatmap.")
+
+        month_options = list(range(1, 13))
+        month_default = (most_active_month - 1) if most_active_month else 0
+        selected_month = st.selectbox(
+            "Show every leadership change that occurred in this month",
+            month_options,
+            index=month_default,
+            format_func=lambda month: month_names[month - 1],
+            key="num1_leadership_selected_month",
+        )
+        month_events = changes.loc[changes["month"].eq(selected_month)]
+        st.write(f"{len(month_events):,} change(s) in {month_names[selected_month - 1]} across the selected period.")
+        if month_events.empty:
+            st.info("No No. 1 changes occurred in this month in the selected period.")
+        else:
+            st.dataframe(_num1_change_display(month_events), width="stretch", hide_index=True)
+
+    with year_type_tab:
+        st.markdown("**No. 1 turnover by Gregorian calendar-year type**")
+        year_groups = (
+            in_range.groupby("year_type", dropna=False)
+            .agg(
+                years_represented=("year", "nunique"),
+                chart_weeks_observed=("chart_date", "size"),
+                chart_transitions=("has_previous_chart", "sum"),
+                changes=("is_leadership_change", "sum"),
+            )
+            .reindex(YEAR_TYPE_LABELS)
+        )
+        year_groups["years_represented"] = year_groups["years_represented"].fillna(0).astype(int)
+        year_groups["chart_weeks_observed"] = year_groups["chart_weeks_observed"].fillna(0).astype(int)
+        year_groups["chart_transitions"] = year_groups["chart_transitions"].fillna(0).astype(int)
+        year_groups["changes"] = year_groups["changes"].fillna(0).astype(int)
+        year_groups["change_rate"] = year_groups.apply(
+            lambda row: row["changes"] / row["chart_transitions"]
+            if row["chart_transitions"] else float("nan"), axis=1
+        )
+        year_groups["changes_per_52"] = year_groups["change_rate"] * 52.0
+
+        if show_heatmaps:
+            type_cells: list[dict[str, object]] = []
+            for kind in ["Common", "Leap"]:
+                for weekday in YEAR_TYPE_WEEKDAYS:
+                    label = f"{kind} year · {weekday}"
+                    row = year_groups.loc[f"{kind} year starting {weekday}"]
+                    if int(row["years_represented"]) == 0 or pd.isna(row["changes_per_52"]):
+                        type_cells.append({
+                            "label": label,
+                            "value": None,
+                            "value_text": "N/A",
+                            "detail": "no historical observations",
+                        })
+                    else:
+                        value = float(row["changes_per_52"])
+                        type_cells.append({
+                            "label": label,
+                            "value": value,
+                            "value_text": f"{value:.1f} / 52",
+                            "detail": (
+                                f"{int(row['changes']):,} changes · "
+                                f"{int(row['years_represented'])} year(s)"
+                            ),
+                            "title": (
+                                f"{label}: {value:.2f} changes per 52 chart transitions; "
+                                f"{int(row['changes'])} changes across "
+                                f"{int(row['chart_transitions'])} observed transitions."
+                            ),
+                        })
+            _render_num1_heatmap_grid(type_cells, columns=7)
+            st.caption(
+                "Color intensity compares changes per 52 observed chart-to-chart transitions, "
+                "not raw totals. This normalizes categories with different numbers of years or "
+                "partial-year coverage."
+            )
+        else:
+            st.info("Turn on 'Load charts' above to display the heatmap.")
+
+        type_table = year_groups.reset_index().rename(columns={
+            "year_type": "Year type",
+            "years_represented": "Years represented",
+            "chart_weeks_observed": "Chart weeks observed",
+            "chart_transitions": "Chart-to-chart comparisons",
+            "changes": "#1 changes",
+        })
+        type_table["Change rate"] = type_table.apply(
+            lambda row: f"{row['change_rate'] * 100:.1f}%" if pd.notna(row["change_rate"]) else "N/A",
+            axis=1,
+        )
+        type_table["Changes per 52 comparisons"] = type_table["changes_per_52"].map(
+            lambda value: f"{value:.2f}" if pd.notna(value) else "N/A"
+        )
+        st.markdown("**All 14 Gregorian year types**")
+        st.caption(
+            "Leap year starting Saturday is currently N/A because the chart archive begins in 2003; "
+            "the next Gregorian year of that type is 2028."
+        )
+        st.dataframe(
+            type_table[[
+                "Year type", "Years represented", "Chart weeks observed",
+                "Chart-to-chart comparisons", "#1 changes", "Change rate",
+                "Changes per 52 comparisons",
+            ]],
+            width="stretch",
+            hide_index=True,
+        )
+
+        valid_rates = year_groups["changes_per_52"].dropna()
+        default_type_index = (
+            YEAR_TYPE_LABELS.index(valid_rates.idxmax()) if not valid_rates.empty else 0
+        )
+        selected_type = st.selectbox(
+            "Explore a Gregorian year type",
+            YEAR_TYPE_LABELS,
+            index=default_type_index,
+            key="num1_leadership_selected_year_type",
+        )
+        selected_type_events = changes.loc[changes["year_type"].eq(selected_type)]
+        selected_type_years = in_range.loc[in_range["year_type"].eq(selected_type)].groupby(
+            ["year", "year_type"], as_index=False
+        ).agg(
+            chart_weeks_observed=("chart_date", "size"),
+            chart_transitions=("has_previous_chart", "sum"),
+            changes=("is_leadership_change", "sum"),
+        )
+        if selected_type_years.empty:
+            st.info("No historical observations for this year type in the selected chart-date range. It is shown as N/A, not zero activity.")
+        else:
+            selected_type_years["Change rate"] = selected_type_years.apply(
+                lambda row: f"{row['changes'] / row['chart_transitions'] * 100:.1f}%"
+                if row["chart_transitions"] else "N/A",
+                axis=1,
+            )
+            selected_type_years = selected_type_years.rename(columns={
+                "year": "Calendar year",
+                "chart_weeks_observed": "Chart weeks observed",
+                "chart_transitions": "Chart-to-chart comparisons",
+                "changes": "#1 changes",
+            })
+            with st.expander("Calendar-year breakdown", expanded=False):
+                st.dataframe(
+                    selected_type_years[[
+                        "Calendar year", "Chart weeks observed",
+                        "Chart-to-chart comparisons", "#1 changes", "Change rate",
+                    ]],
+                    width="stretch",
+                    hide_index=True,
+                )
+            st.write(
+                f"{len(selected_type_events):,} leadership change(s) occurred in "
+                f"{selected_type} year(s) in the selected period."
+            )
+            if selected_type_events.empty:
+                st.info("No leadership changes occurred in the selected year type and date range.")
+            else:
+                st.dataframe(
+                    _num1_change_display(selected_type_events),
+                    width="stretch",
+                    hide_index=True,
+                )
+
+
 def _render_years_eras(pkg: dict[str, pd.DataFrame], top_n: int) -> None:
     years = pkg["years"]
     if years.empty:
@@ -8324,11 +8718,24 @@ def render_analytics_tab() -> None:
 
     section_cols = st.columns([1.8, 1.0, 1.0, 1.1])
     section = section_cols[0].selectbox("Analytics section", ANALYTICS_SECTIONS, key="analytics_section")
-    top_n = int(section_cols[1].slider("Top N rows", 5, 100, 25, 5, key="analytics_top_n"))
+    is_num1_patterns = section == "No. 1 Leadership Patterns"
+    if is_num1_patterns:
+        top_n = 25  # Not used; leadership event tables always show every matching change.
+        section_cols[1].caption("All matching records")
+    else:
+        top_n = int(section_cols[1].slider("Top N rows", 5, 100, 25, 5, key="analytics_top_n"))
     chart_key = "analytics_show_charts_" + re.sub(r"[^a-z0-9]+", "_", section.lower()).strip("_")
-    show_charts = section_cols[2].checkbox("Load charts", value=False, key=chart_key)
+    show_charts = section_cols[2].checkbox(
+        "Load heatmaps" if is_num1_patterns else "Load charts",
+        value=is_num1_patterns,
+        key=chart_key,
+    )
     load_section_key = "analytics_load_section_" + re.sub(r"[^a-z0-9]+", "_", section.lower()).strip("_")
-    load_section = section_cols[3].checkbox("Load section", value=False, key=load_section_key)
+    load_section = section_cols[3].checkbox(
+        "Load section",
+        value=is_num1_patterns,
+        key=load_section_key,
+    )
 
     if start_date > end_date:
         st.error("Start date must be on or before end date.")
@@ -8336,6 +8743,10 @@ def render_analytics_tab() -> None:
 
     if not load_section:
         st.caption("Analytics section data is paused. Turn on 'Load section' when you want to render the selected Analytics view.")
+        return
+
+    if section == "No. 1 Leadership Patterns":
+        _render_num1_leadership_patterns(start_date, end_date, show_heatmaps=show_charts)
         return
 
     artist_view = "Artist analytics"
