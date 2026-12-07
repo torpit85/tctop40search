@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
+import os
 import sqlite3
 import re
 import math
 import html
+import tempfile
 from pathlib import Path
 from typing import Iterable
 
@@ -177,6 +180,130 @@ def get_connection() -> sqlite3.Connection:
         raise FileNotFoundError(f'Database not found: {DB_PATH}')
     conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    return conn
+
+
+@st.cache_resource(ttl=300)
+def get_listenbrainz_connection() -> sqlite3.Connection:
+    """Download and open the private ListenBrainz forecast artifact from R2 read-only.
+
+    Streamlit Community Cloud's local filesystem is treated as an ephemeral cache.
+    The object is keyed by its uploader-provided SHA-256 metadata, downloaded only
+    when that version is not already cached, and verified before SQLite opens it.
+    """
+    try:
+        cfg = st.secrets["listenbrainz_r2"]
+    except Exception as exc:
+        raise RuntimeError(
+            "ListenBrainz R2 credentials are not configured. Add the [listenbrainz_r2] "
+            "section to Streamlit Community Cloud App Settings > Secrets."
+        ) from exc
+
+    required = ("endpoint_url", "bucket_name", "object_key", "access_key_id", "secret_access_key")
+    missing = [name for name in required if not str(cfg.get(name, "")).strip()]
+    if missing:
+        raise RuntimeError(
+            "The [listenbrainz_r2] Streamlit secrets section is missing: " + ", ".join(missing)
+        )
+
+    try:
+        import boto3
+    except ImportError as exc:
+        raise RuntimeError(
+            "The ListenBrainz R2 reader requires boto3. Add boto3 to requirements.txt and redeploy."
+        ) from exc
+
+    client = boto3.client(
+        "s3",
+        endpoint_url=str(cfg["endpoint_url"]).strip(),
+        aws_access_key_id=str(cfg["access_key_id"]).strip(),
+        aws_secret_access_key=str(cfg["secret_access_key"]).strip(),
+        region_name=str(cfg.get("region_name", "auto") or "auto").strip(),
+    )
+    bucket = str(cfg["bucket_name"]).strip()
+    object_key = str(cfg["object_key"]).strip()
+
+    try:
+        head = client.head_object(Bucket=bucket, Key=object_key)
+    except Exception as exc:
+        raise RuntimeError(
+            "Could not read the ListenBrainz artifact metadata from R2. Check the bucket, "
+            "object key, endpoint, and read-only token scope."
+        ) from exc
+
+    remote_size = int(head.get("ContentLength", 0) or 0)
+    remote_sha = str((head.get("Metadata") or {}).get("sha256", "")).lower()
+    if remote_size <= 0:
+        raise RuntimeError("The ListenBrainz R2 object is empty or has an invalid size.")
+    if not re.fullmatch(r"[0-9a-f]{64}", remote_sha):
+        raise RuntimeError("The ListenBrainz R2 object is missing valid SHA-256 metadata.")
+
+    cache_dir = Path(tempfile.gettempdir()) / "tctop40-listenbrainz-cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_path = cache_dir / f"listenbrainz_forecast_{remote_sha}.sqlite"
+
+    def _sha256_file(path: Path) -> str:
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for block in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(block)
+        return digest.hexdigest()
+
+    needs_download = not cache_path.is_file() or cache_path.stat().st_size != remote_size
+    if needs_download:
+        temporary_path = cache_dir / f".{remote_sha}.download"
+        temporary_path.unlink(missing_ok=True)
+        try:
+            client.download_file(bucket, object_key, str(temporary_path))
+            if temporary_path.stat().st_size != remote_size:
+                raise RuntimeError("Downloaded ListenBrainz artifact size does not match R2 metadata.")
+            if _sha256_file(temporary_path) != remote_sha:
+                raise RuntimeError("Downloaded ListenBrainz artifact SHA-256 does not match R2 metadata.")
+            os.chmod(temporary_path, 0o600)
+            os.replace(temporary_path, cache_path)
+        finally:
+            temporary_path.unlink(missing_ok=True)
+    elif _sha256_file(cache_path) != remote_sha:
+        # A same-name cache file that fails checksum validation is never trusted.
+        cache_path.unlink(missing_ok=True)
+        temporary_path = cache_dir / f".{remote_sha}.download"
+        temporary_path.unlink(missing_ok=True)
+        try:
+            client.download_file(bucket, object_key, str(temporary_path))
+            if temporary_path.stat().st_size != remote_size or _sha256_file(temporary_path) != remote_sha:
+                raise RuntimeError("Re-downloaded ListenBrainz artifact failed size or SHA-256 verification.")
+            os.chmod(temporary_path, 0o600)
+            os.replace(temporary_path, cache_path)
+        finally:
+            temporary_path.unlink(missing_ok=True)
+
+    uri = cache_path.resolve().as_uri() + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    try:
+        integrity = conn.execute("PRAGMA integrity_check").fetchone()
+        if not integrity or str(integrity[0]).lower() != "ok":
+            raise RuntimeError("The downloaded ListenBrainz SQLite artifact failed integrity_check.")
+        tables = {
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        required_tables = {
+            "listenbrainz_import_batch",
+            "listenbrainz_track_alias",
+            "listenbrainz_track_reject",
+            "listenbrainz_weekly_track_play",
+        }
+        missing_tables = required_tables - tables
+        if missing_tables:
+            raise RuntimeError(
+                "The ListenBrainz artifact is missing required tables: " + ", ".join(sorted(missing_tables))
+            )
+        if "listenbrainz_listen" in tables:
+            raise RuntimeError("The R2 model artifact unexpectedly contains raw individual listens.")
+    except Exception:
+        conn.close()
+        raise
     return conn
 
 
@@ -4521,6 +4648,270 @@ def _render_lastfm_forecast_lab(top_n: int) -> None:
 
 
 
+@st.cache_data(show_spinner=False, ttl=CACHE_TTL_SECONDS, max_entries=CACHE_MAX_ENTRIES)
+def load_listenbrainz_forecast_signals(chart_date: str) -> dict[str, object]:
+    """Load ListenBrainz-only aggregates for a chart date from the private R2 artifact."""
+    chart_date = _coerce_chart_date_value(chart_date)
+    chart_conn = get_connection()
+    lb_conn = get_listenbrainz_connection()
+
+    chart_row = chart_conn.execute(
+        "SELECT chart_week_id, chart_date FROM chart_week WHERE chart_date = ? LIMIT 1",
+        (chart_date,),
+    ).fetchone()
+
+    empty_payload: dict[str, object] = {
+        "summary": {
+            "chart_week_id": None,
+            "chart_date": chart_date,
+            "total_rows": 0,
+            "matched_rows": 0,
+            "unmatched_rows": 0,
+            "total_plays": 0,
+            "matched_plays": 0,
+            "matched_play_share": 0.0,
+            "period_from_local": None,
+            "period_to_local": None,
+        },
+        "pressure": pd.DataFrame(),
+        "upward": pd.DataFrame(),
+        "softening": pd.DataFrame(),
+        "unmatched": pd.DataFrame(),
+    }
+    if chart_row is None:
+        return empty_payload
+
+    chart_week_id = int(chart_row["chart_week_id"])
+    empty_payload["summary"]["chart_week_id"] = chart_week_id  # type: ignore[index]
+
+    summary_row = lb_conn.execute(
+        """
+        SELECT
+            COUNT(*) AS total_rows,
+            SUM(CASE WHEN canonical_song_id IS NOT NULL THEN 1 ELSE 0 END) AS matched_rows,
+            SUM(CASE WHEN canonical_song_id IS NULL THEN 1 ELSE 0 END) AS unmatched_rows,
+            SUM(COALESCE(playcount, 0)) AS total_plays,
+            SUM(CASE WHEN canonical_song_id IS NOT NULL THEN COALESCE(playcount, 0) ELSE 0 END) AS matched_plays,
+            MIN(period_from_local) AS period_from_local,
+            MAX(period_to_local) AS period_to_local
+        FROM listenbrainz_weekly_track_play
+        WHERE chart_date = ?
+        """,
+        (chart_date,),
+    ).fetchone()
+    if summary_row is None or int(summary_row["total_rows"] or 0) == 0:
+        return empty_payload
+
+    total_rows = int(summary_row["total_rows"] or 0)
+    matched_rows = int(summary_row["matched_rows"] or 0)
+    unmatched_rows = int(summary_row["unmatched_rows"] or 0)
+    total_plays = int(summary_row["total_plays"] or 0)
+    matched_plays = int(summary_row["matched_plays"] or 0)
+    matched_play_share = (matched_plays / total_plays) if total_plays else 0.0
+
+    # Aggregate source aliases by canonical song before joining the chart. This
+    # prevents a song with multiple ListenBrainz artist/title aliases from
+    # appearing multiple times in the chart pressure table.
+    lb_current = pd.read_sql_query(
+        """
+        SELECT
+            canonical_song_id,
+            MIN(listenbrainz_rank) AS listenbrainz_rank,
+            SUM(COALESCE(playcount, 0)) AS plays,
+            COUNT(*) AS listenbrainz_alias_rows
+        FROM listenbrainz_weekly_track_play
+        WHERE chart_date = ?
+          AND canonical_song_id IS NOT NULL
+        GROUP BY canonical_song_id
+        """,
+        lb_conn,
+        params=(chart_date,),
+    )
+    chart_entries = pd.read_sql_query(
+        """
+        SELECT
+            position AS chart_rank,
+            song_title_display AS song,
+            full_artist_display AS artist,
+            canonical_song_id
+        FROM entry
+        WHERE chart_week_id = ?
+        """,
+        chart_conn,
+        params=(chart_week_id,),
+    )
+    if lb_current.empty or chart_entries.empty:
+        pressure = pd.DataFrame(columns=[
+            "chart_rank", "listenbrainz_rank", "song", "artist", "plays",
+            "play_pressure", "listenbrainz_alias_rows", "canonical_song_id",
+        ])
+    else:
+        pressure = chart_entries.merge(lb_current, on="canonical_song_id", how="inner")
+        pressure["play_pressure"] = (
+            pd.to_numeric(pressure["chart_rank"], errors="coerce")
+            - pd.to_numeric(pressure["listenbrainz_rank"], errors="coerce")
+        )
+        pressure = pressure.sort_values("chart_rank").reset_index(drop=True)
+
+    unmatched = pd.read_sql_query(
+        """
+        SELECT
+            listenbrainz_rank,
+            listenbrainz_track_name,
+            listenbrainz_artist_name,
+            playcount AS plays,
+            canonical_song_id
+        FROM listenbrainz_weekly_track_play
+        WHERE chart_date = ?
+          AND canonical_song_id IS NULL
+        ORDER BY listenbrainz_rank, playcount DESC, listenbrainz_track_name
+        """,
+        lb_conn,
+        params=(chart_date,),
+    )
+
+    for df in (pressure, unmatched):
+        if not df.empty:
+            for col in ("chart_rank", "listenbrainz_rank", "plays", "play_pressure", "listenbrainz_alias_rows"):
+                if col in df.columns:
+                    df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    if not pressure.empty:
+        pressure["plays"] = pressure["plays"].fillna(0).astype(int)
+        pressure["matched_play_share"] = (pressure["plays"] / matched_plays) if matched_plays else 0.0
+        upward = pressure.loc[pressure["play_pressure"] > 0].copy().sort_values(
+            ["play_pressure", "plays"], ascending=[False, False]
+        )
+        softening = pressure.loc[pressure["play_pressure"] < 0].copy().sort_values(
+            ["play_pressure", "plays"], ascending=[True, False]
+        )
+    else:
+        upward = pd.DataFrame()
+        softening = pd.DataFrame()
+
+    if not unmatched.empty:
+        unmatched["plays"] = unmatched["plays"].fillna(0).astype(int)
+
+    return {
+        "summary": {
+            "chart_week_id": chart_week_id,
+            "chart_date": chart_date,
+            "total_rows": total_rows,
+            "matched_rows": matched_rows,
+            "unmatched_rows": unmatched_rows,
+            "total_plays": total_plays,
+            "matched_plays": matched_plays,
+            "matched_play_share": matched_play_share,
+            "period_from_local": summary_row["period_from_local"],
+            "period_to_local": summary_row["period_to_local"],
+        },
+        "pressure": pressure,
+        "upward": upward,
+        "softening": softening,
+        "unmatched": unmatched,
+    }
+
+
+def _format_listenbrainz_signal_columns(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    if "matched_play_share" in out.columns:
+        out["matched_play_share"] = (
+            pd.to_numeric(out["matched_play_share"], errors="coerce") * 100
+        ).round(1).astype(str) + "%"
+    if "play_pressure" in out.columns:
+        out["play_pressure"] = pd.to_numeric(out["play_pressure"], errors="coerce").round(0).astype("Int64")
+    for col in ("chart_rank", "listenbrainz_rank", "plays", "listenbrainz_alias_rows"):
+        if col in out.columns:
+            out[col] = pd.to_numeric(out[col], errors="coerce").astype("Int64")
+    return out
+
+
+def _render_listenbrainz_play_data_model(selected_chart_date: str, top_n: int) -> None:
+    st.markdown("### ListenBrainz Play Data Model")
+    try:
+        data = load_listenbrainz_forecast_signals(selected_chart_date)
+    except Exception as exc:
+        st.error(f"ListenBrainz data could not be loaded ({type(exc).__name__}). Check the [listenbrainz_r2] Streamlit secrets and R2 read token.")
+        return
+
+    summary = data["summary"]
+    pressure = data["pressure"]
+    upward = data["upward"]
+    softening = data["softening"]
+    unmatched = data["unmatched"]
+    if int(summary["total_rows"] or 0) == 0:
+        st.info("No ListenBrainz weekly aggregates are available for this chart week in the R2 model artifact.")
+        return
+
+    st.caption(
+        "This view uses ListenBrainz weekly aggregates only; Last.fm tables and play counts are not read or combined. "
+        "A large share of the original ListenBrainz archive was submitted through ListenBrainz's Last.fm importer, "
+        "so the source-separated ListenBrainz and Last.fm views should not be treated as statistically independent populations."
+    )
+    if summary.get("period_from_local") and summary.get("period_to_local"):
+        st.caption(
+            f"Forecast listening window: {summary['period_from_local']} through {summary['period_to_local']}"
+        )
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Imported ListenBrainz rows", f"{int(summary['total_rows']):,}")
+    c2.metric("Matched rows", f"{int(summary['matched_rows']):,}")
+    c3.metric("Matched listens", f"{int(summary['matched_plays']):,}")
+    c4.metric("Matched listen share", f"{float(summary['matched_play_share']):.1%}")
+
+    if pressure.empty:
+        st.warning("ListenBrainz aggregates exist, but none are matched to songs on this chart week. Review the ListenBrainz aliases.")
+        return
+
+    display_cols = [
+        "chart_rank", "listenbrainz_rank", "song", "artist", "plays",
+        "play_pressure", "matched_play_share", "listenbrainz_alias_rows",
+    ]
+    st.markdown("**ListenBrainz play pressure by chart song**")
+    _display_df(_format_listenbrainz_signal_columns(pressure), display_cols)
+
+    c1, c2 = st.columns(2)
+    with c1:
+        st.markdown("**Upward pressure watch**")
+        if upward.empty:
+            st.caption("No matched chart songs had positive ListenBrainz pressure this week.")
+        else:
+            _display_df(_format_listenbrainz_signal_columns(upward.head(top_n)), display_cols)
+    with c2:
+        st.markdown("**Softening watch**")
+        if softening.empty:
+            st.caption("No matched chart songs had negative ListenBrainz pressure this week.")
+        else:
+            _display_df(_format_listenbrainz_signal_columns(softening.head(top_n)), display_cols)
+
+    st.markdown("**Unmatched ListenBrainz watch**")
+    if unmatched.empty:
+        st.caption("All imported ListenBrainz rows for this week are matched to canonical songs.")
+    else:
+        unmatched_display = unmatched.rename(columns={
+            "listenbrainz_rank": "ListenBrainz Rank",
+            "listenbrainz_track_name": "ListenBrainz Track",
+            "listenbrainz_artist_name": "ListenBrainz Artist",
+            "plays": "Listens",
+            "canonical_song_id": "Canonical Song ID",
+        })
+        _display_df(unmatched_display.head(top_n))
+
+
+def _render_listenbrainz_forecast_lab(top_n: int) -> None:
+    chart_dates = load_chart_dates()
+    if not chart_dates:
+        st.info("No chart dates are available in the database yet.")
+        return
+    selected_chart_date = st.selectbox(
+        "Forecast from chart week",
+        chart_dates,
+        index=0,
+        key="forecast_lab_listenbrainz_chart_date",
+    )
+    _render_listenbrainz_play_data_model(selected_chart_date, top_n)
+
+
 def _clip_score(value: object, lower: float = 0.0, upper: float = 100.0) -> float:
     try:
         val = float(value)
@@ -4690,6 +5081,393 @@ def load_lastfm_composite_signals(chart_date: str) -> dict[str, object]:
     signals["lastfm_rank_change"] = signals["previous_lastfm_rank"] - signals["lastfm_rank"]
     signals["lastfm_play_change"] = signals["lastfm_plays"] - signals["previous_lastfm_plays"]
     return {"summary": summary, "signals": signals, "previous_chart_date": prev_row["chart_date"] if prev_row else None}
+
+
+@st.cache_data(show_spinner=False, ttl=CACHE_TTL_SECONDS, max_entries=CACHE_MAX_ENTRIES)
+def load_listenbrainz_composite_signals(chart_date: str) -> dict[str, object]:
+    """Aggregate current and previous ListenBrainz weeks by canonical song; never reads Last.fm tables."""
+    chart_date = _coerce_chart_date_value(chart_date)
+    conn = get_listenbrainz_connection()
+    empty = {"summary": {}, "signals": pd.DataFrame(), "previous_chart_date": None}
+
+    prev_row = conn.execute(
+        """
+        SELECT chart_date
+        FROM listenbrainz_weekly_track_play
+        WHERE chart_date < ? AND canonical_song_id IS NOT NULL
+        GROUP BY chart_date
+        ORDER BY chart_date DESC
+        LIMIT 1
+        """,
+        (chart_date,),
+    ).fetchone()
+    summary_row = conn.execute(
+        """
+        SELECT
+            COUNT(*) AS total_rows,
+            SUM(CASE WHEN canonical_song_id IS NOT NULL THEN 1 ELSE 0 END) AS matched_rows,
+            SUM(CASE WHEN canonical_song_id IS NULL THEN 1 ELSE 0 END) AS unmatched_rows,
+            SUM(COALESCE(playcount, 0)) AS total_plays,
+            SUM(CASE WHEN canonical_song_id IS NOT NULL THEN COALESCE(playcount, 0) ELSE 0 END) AS matched_plays
+        FROM listenbrainz_weekly_track_play
+        WHERE chart_date = ?
+        """,
+        (chart_date,),
+    ).fetchone()
+
+    total_plays = int(summary_row["total_plays"] or 0) if summary_row else 0
+    matched_plays = int(summary_row["matched_plays"] or 0) if summary_row else 0
+    summary = {
+        "chart_date": chart_date,
+        "total_rows": int(summary_row["total_rows"] or 0) if summary_row else 0,
+        "matched_rows": int(summary_row["matched_rows"] or 0) if summary_row else 0,
+        "unmatched_rows": int(summary_row["unmatched_rows"] or 0) if summary_row else 0,
+        "total_plays": total_plays,
+        "matched_plays": matched_plays,
+        "matched_play_share": (matched_plays / total_plays) if total_plays else 0.0,
+    }
+
+    current = pd.read_sql_query(
+        """
+        SELECT
+            canonical_song_id,
+            MIN(listenbrainz_rank) AS listenbrainz_rank,
+            SUM(COALESCE(playcount, 0)) AS listenbrainz_plays,
+            COUNT(*) AS listenbrainz_alias_rows
+        FROM listenbrainz_weekly_track_play
+        WHERE chart_date = ? AND canonical_song_id IS NOT NULL
+        GROUP BY canonical_song_id
+        """,
+        conn,
+        params=(chart_date,),
+    )
+    if current.empty:
+        return {"summary": summary, "signals": pd.DataFrame(), "previous_chart_date": prev_row["chart_date"] if prev_row else None}
+
+    if prev_row is not None:
+        previous = pd.read_sql_query(
+            """
+            SELECT
+                canonical_song_id,
+                MIN(listenbrainz_rank) AS previous_listenbrainz_rank,
+                SUM(COALESCE(playcount, 0)) AS previous_listenbrainz_plays
+            FROM listenbrainz_weekly_track_play
+            WHERE chart_date = ? AND canonical_song_id IS NOT NULL
+            GROUP BY canonical_song_id
+            """,
+            conn,
+            params=(str(prev_row["chart_date"]),),
+        )
+    else:
+        previous = pd.DataFrame(columns=[
+            "canonical_song_id", "previous_listenbrainz_rank", "previous_listenbrainz_plays"
+        ])
+
+    signals = current.merge(previous, on="canonical_song_id", how="left")
+    for col in [
+        "canonical_song_id", "listenbrainz_rank", "listenbrainz_plays", "listenbrainz_alias_rows",
+        "previous_listenbrainz_rank", "previous_listenbrainz_plays",
+    ]:
+        if col in signals.columns:
+            signals[col] = pd.to_numeric(signals[col], errors="coerce")
+    signals["listenbrainz_play_share"] = signals["listenbrainz_plays"] / matched_plays if matched_plays else 0.0
+    signals["listenbrainz_rank_change"] = signals["previous_listenbrainz_rank"] - signals["listenbrainz_rank"]
+    signals["listenbrainz_play_change"] = signals["listenbrainz_plays"] - signals["previous_listenbrainz_plays"]
+    return {"summary": summary, "signals": signals, "previous_chart_date": prev_row["chart_date"] if prev_row else None}
+
+
+def _listenbrainz_composite_signal(row: pd.Series) -> str:
+    hist = float(row.get("historical_score", 50.0) or 50.0)
+    mom = float(row.get("momentum_score_norm", 50.0) or 50.0)
+    pressure = float(row.get("listenbrainz_pressure_score", 50.0) or 50.0)
+    lb_mom = float(row.get("listenbrainz_momentum_score", 50.0) or 50.0)
+    comp = float(row.get("composite_score", 50.0) or 50.0)
+    pos = _safe_int(row.get("position")) or 99
+    dropout = float(row.get("dropout_risk", 0.0) or 0.0)
+    has_lb = bool(row.get("has_listenbrainz_match", False))
+
+    if pos <= 5 and comp >= 78 and hist >= 65:
+        return "High #1 / Top 5 threat"
+    if dropout >= 0.55 and pressure < 50:
+        return "Dropout risk"
+    if hist >= 68 and pressure >= 60 and mom >= 55:
+        return "High-confidence strength"
+    if hist >= 68 and has_lb and pressure < 42:
+        return "Historical strength, ListenBrainz weakness"
+    if hist < 58 and pressure >= 65:
+        return "ListenBrainz sleeper"
+    if pressure <= 35 or lb_mom <= 35:
+        return "Softening risk"
+    if abs(pressure - 50) <= 8 and abs(lb_mom - 50) <= 10:
+        return "Stable / aligned"
+    if pressure > 58 or lb_mom > 58:
+        return "Positive ListenBrainz nudge"
+    return "Mixed signal"
+
+
+def _build_listenbrainz_composite_forecast(
+    chart: pd.DataFrame, selected_date: pd.Timestamp, max_neighbors: int
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    forecast, similar = _forecast_for_chart_date(chart, selected_date, max_neighbors=max_neighbors)
+    if forecast.empty:
+        return forecast, similar
+
+    selected_label = pd.to_datetime(selected_date).strftime("%Y-%m-%d")
+    momentum = load_momentum_index_base()
+    if not momentum.empty:
+        momentum_week = momentum.loc[momentum["chart_date"].dt.strftime("%Y-%m-%d") == selected_label, [
+            "entry_id", "canonical_song_id", "song_key", "normalized_momentum_index", "raw_momentum_index", "momentum_type"
+        ]].copy()
+        forecast = forecast.merge(
+            momentum_week,
+            on=[c for c in ["entry_id", "canonical_song_id", "song_key"] if c in forecast.columns and c in momentum_week.columns],
+            how="left",
+        )
+    else:
+        forecast["normalized_momentum_index"] = pd.NA
+        forecast["raw_momentum_index"] = pd.NA
+        forecast["momentum_type"] = ""
+
+    lb_payload = load_listenbrainz_composite_signals(selected_label)
+    lb_summary = lb_payload.get("summary", {}) if isinstance(lb_payload, dict) else {}
+    lb = lb_payload.get("signals", pd.DataFrame()) if isinstance(lb_payload, dict) else pd.DataFrame()
+    if not isinstance(lb, pd.DataFrame):
+        lb = pd.DataFrame()
+
+    lb_cols = [
+        "listenbrainz_rank", "listenbrainz_plays", "listenbrainz_play_share",
+        "listenbrainz_alias_rows", "previous_listenbrainz_rank", "previous_listenbrainz_plays",
+        "listenbrainz_rank_change", "listenbrainz_play_change",
+    ]
+    if not lb.empty and "canonical_song_id" in forecast.columns:
+        forecast = forecast.merge(lb, on="canonical_song_id", how="left")
+    else:
+        for col in lb_cols:
+            forecast[col] = pd.NA
+
+    forecast["has_listenbrainz_match"] = forecast["listenbrainz_rank"].notna()
+    forecast["historical_score"] = forecast.apply(_historical_forecast_score, axis=1).round(1)
+    forecast["momentum_score_norm"] = pd.to_numeric(
+        forecast.get("normalized_momentum_index"), errors="coerce"
+    ).fillna(50.0).clip(0, 100).round(1)
+
+    forecast["listenbrainz_pressure"] = pd.to_numeric(forecast["position"], errors="coerce") - pd.to_numeric(
+        forecast.get("listenbrainz_rank"), errors="coerce"
+    )
+    forecast["listenbrainz_pressure_score"] = (
+        50.0 + forecast["listenbrainz_pressure"].fillna(0) * 2.5
+    ).clip(0, 100).round(1)
+    forecast.loc[~forecast["has_listenbrainz_match"], "listenbrainz_pressure_score"] = 50.0
+
+    play_delta_score = (
+        50.0 + pd.to_numeric(forecast.get("listenbrainz_play_change"), errors="coerce").fillna(0) * 2.0
+    ).clip(0, 100)
+    rank_delta_score = (
+        50.0 + pd.to_numeric(forecast.get("listenbrainz_rank_change"), errors="coerce").fillna(0) * 3.0
+    ).clip(0, 100)
+    forecast["listenbrainz_momentum_score"] = (0.6 * play_delta_score + 0.4 * rank_delta_score).clip(0, 100).round(1)
+    forecast.loc[~forecast["has_listenbrainz_match"], "listenbrainz_momentum_score"] = 50.0
+
+    matched_play_share = float(lb_summary.get("matched_play_share", 0.0) or 0.0) if isinstance(lb_summary, dict) else 0.0
+    if matched_play_share >= 0.80:
+        lb_weight_multiplier = 1.0
+    elif matched_play_share >= 0.65:
+        lb_weight_multiplier = 0.8
+    elif matched_play_share >= 0.50:
+        lb_weight_multiplier = 0.6
+    else:
+        lb_weight_multiplier = 0.4
+
+    # Source-specific counterpart to the Last.fm composite. Last.fm inputs and
+    # scores are never joined into this forecast.
+    hist_w = 0.55
+    momentum_w = 0.20
+    pressure_w = 0.15 * lb_weight_multiplier
+    lb_momentum_w = 0.10 * lb_weight_multiplier
+    hist_w += max(0.0, 1.0 - (hist_w + momentum_w + pressure_w + lb_momentum_w))
+
+    forecast["composite_score"] = (
+        hist_w * forecast["historical_score"]
+        + momentum_w * forecast["momentum_score_norm"]
+        + pressure_w * forecast["listenbrainz_pressure_score"]
+        + lb_momentum_w * forecast["listenbrainz_momentum_score"]
+    ).clip(0, 100).round(1)
+    forecast["forecast_signal"] = forecast.apply(_listenbrainz_composite_signal, axis=1)
+    forecast = forecast.sort_values(
+        ["composite_score", "historical_score", "position"], ascending=[False, False, True]
+    ).reset_index(drop=True)
+    forecast["composite_rank"] = forecast.index + 1
+    forecast.attrs["listenbrainz_summary"] = lb_summary
+    forecast.attrs["previous_listenbrainz_chart_date"] = lb_payload.get("previous_chart_date") if isinstance(lb_payload, dict) else None
+    forecast.attrs["listenbrainz_weight_multiplier"] = lb_weight_multiplier
+    return forecast, similar
+
+
+def _format_listenbrainz_composite_columns(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    for col in [
+        "listenbrainz_rank", "listenbrainz_plays", "listenbrainz_alias_rows",
+        "previous_listenbrainz_rank", "previous_listenbrainz_plays",
+        "listenbrainz_rank_change", "listenbrainz_play_change",
+    ]:
+        if col in out.columns:
+            out[col] = pd.to_numeric(out[col], errors="coerce").astype("Int64")
+    for col in [
+        "listenbrainz_pressure", "historical_score", "momentum_score_norm",
+        "listenbrainz_pressure_score", "listenbrainz_momentum_score", "composite_score",
+        "expected_next_position", "dropout_risk", "top10_probability",
+    ]:
+        if col in out.columns:
+            if col in ["dropout_risk", "top10_probability"]:
+                out[col] = (pd.to_numeric(out[col], errors="coerce") * 100).round(1).astype(str) + "%"
+            else:
+                out[col] = pd.to_numeric(out[col], errors="coerce").round(1)
+    if "listenbrainz_play_share" in out.columns:
+        out["listenbrainz_play_share"] = (
+            pd.to_numeric(out["listenbrainz_play_share"], errors="coerce") * 100
+        ).round(1).astype(str) + "%"
+    if "move" in out.columns:
+        out["move"] = out["move"].apply(_format_movement)
+    return out
+
+
+def _render_listenbrainz_composite_forecast_lab(top_n: int) -> None:
+    st.markdown("### ListenBrainz Composite Forecast Model")
+    st.caption(
+        "Combines the historical neighbor forecast, Momentum Index, ListenBrainz rank pressure, and "
+        "ListenBrainz week-over-week movement. This is a source-specific counterpart to the Last.fm "
+        "composite; it does not combine Last.fm counts or scores. The initial ListenBrainz archive "
+        "largely came through the ListenBrainz Last.fm importer, so the two source views are correlated."
+    )
+
+    chart = load_analytics_base()
+    if chart.empty:
+        st.info("No chart data is available in the database yet.")
+        return
+    chart_dates = sorted(chart["chart_date"].dropna().unique())
+    if len(chart_dates) < 8:
+        st.info("ListenBrainz Composite Forecast needs several historical chart weeks before it can compare similar past cases.")
+        return
+
+    controls = st.columns([1.4, 1.0])
+    date_labels = [pd.to_datetime(d).strftime("%Y-%m-%d") for d in chart_dates]
+    selected_label = controls[0].selectbox(
+        "Forecast from chart week", date_labels, index=len(date_labels) - 1,
+        key="forecast_lab_listenbrainz_composite_chart_date"
+    )
+    max_neighbors = int(controls[1].slider(
+        "Similar cases per song", 25, 250, 125, 25,
+        key="forecast_lab_listenbrainz_composite_neighbors"
+    ))
+    selected_date = pd.to_datetime(selected_label)
+
+    try:
+        composite, _similar = _build_listenbrainz_composite_forecast(chart, selected_date, max_neighbors=max_neighbors)
+    except Exception as exc:
+        st.error(f"ListenBrainz composite data could not be loaded ({type(exc).__name__}). Check the [listenbrainz_r2] Streamlit secrets and R2 read token.")
+        return
+    if composite.empty:
+        st.info("Not enough earlier chart history exists before this selected week to build a ListenBrainz composite forecast.")
+        return
+
+    summary = composite.attrs.get("listenbrainz_summary", {}) or {}
+    prev_date = composite.attrs.get("previous_listenbrainz_chart_date")
+    weight_mult = float(composite.attrs.get("listenbrainz_weight_multiplier", 1.0) or 1.0)
+    top_row = composite.iloc[0]
+    render_kpis([
+        ("Forecast week", selected_label),
+        ("Composite leader", top_row.get("title", "—")),
+        ("Leader score", f"{float(top_row.get('composite_score', 0.0)):.1f}"),
+        ("Matched listen share", f"{float(summary.get('matched_play_share', 0.0) or 0.0):.1%}"),
+        ("ListenBrainz prior week", prev_date or "—"),
+        ("ListenBrainz weight", f"{weight_mult:.0%}"),
+    ])
+
+    display_cols = [
+        "composite_rank", "title", "artist", "position", "last_week_position", "move", "weeks_on_chart",
+        "listenbrainz_rank", "listenbrainz_plays", "listenbrainz_pressure",
+        "listenbrainz_rank_change", "listenbrainz_play_change", "historical_score",
+        "momentum_score_norm", "listenbrainz_pressure_score", "listenbrainz_momentum_score",
+        "composite_score", "forecast_signal",
+    ]
+    st.markdown("**ListenBrainz composite forecast ranking**")
+    _display_df(_format_listenbrainz_composite_columns(composite), display_cols)
+
+    c1, c2 = st.columns(2)
+    with c1:
+        st.markdown("**Helped most by ListenBrainz**")
+        helped = composite.loc[composite["has_listenbrainz_match"]].copy()
+        if helped.empty:
+            st.caption("No matched ListenBrainz rows are available for this chart week.")
+        else:
+            helped["listenbrainz_lift"] = (
+                0.15 * (helped["listenbrainz_pressure_score"] - 50.0)
+                + 0.10 * (helped["listenbrainz_momentum_score"] - 50.0)
+            ).round(1)
+            helped = helped.sort_values(
+                ["listenbrainz_lift", "listenbrainz_plays"], ascending=[False, False]
+            ).head(top_n)
+            _display_df(_format_listenbrainz_composite_columns(helped), [
+                "title", "artist", "position", "listenbrainz_rank", "listenbrainz_plays",
+                "listenbrainz_pressure", "listenbrainz_rank_change", "listenbrainz_play_change",
+                "listenbrainz_lift", "composite_score",
+            ])
+
+        st.markdown("**ListenBrainz movers**")
+        movers = composite.loc[
+            composite["has_listenbrainz_match"] & composite["previous_listenbrainz_rank"].notna()
+        ].copy()
+        if movers.empty:
+            st.caption("No previous ListenBrainz week is available for these matched chart songs.")
+        else:
+            movers["abs_rank_change"] = pd.to_numeric(movers["listenbrainz_rank_change"], errors="coerce").abs()
+            movers["abs_play_change"] = pd.to_numeric(movers["listenbrainz_play_change"], errors="coerce").abs()
+            movers = movers.sort_values(
+                ["abs_rank_change", "abs_play_change", "listenbrainz_plays"],
+                ascending=[False, False, False],
+            ).head(top_n)
+            _display_df(_format_listenbrainz_composite_columns(movers), [
+                "title", "artist", "position", "listenbrainz_rank", "previous_listenbrainz_rank",
+                "listenbrainz_rank_change", "listenbrainz_plays", "previous_listenbrainz_plays",
+                "listenbrainz_play_change", "listenbrainz_momentum_score",
+            ])
+
+    with c2:
+        st.markdown("**Softened most by ListenBrainz**")
+        hurt = composite.loc[composite["has_listenbrainz_match"]].copy()
+        if hurt.empty:
+            st.caption("No matched ListenBrainz rows are available for this chart week.")
+        else:
+            hurt["listenbrainz_drag"] = (
+                0.15 * (hurt["listenbrainz_pressure_score"] - 50.0)
+                + 0.10 * (hurt["listenbrainz_momentum_score"] - 50.0)
+            ).round(1)
+            hurt = hurt.sort_values(
+                ["listenbrainz_drag", "listenbrainz_plays"], ascending=[True, False]
+            ).head(top_n)
+            _display_df(_format_listenbrainz_composite_columns(hurt), [
+                "title", "artist", "position", "listenbrainz_rank", "listenbrainz_plays",
+                "listenbrainz_pressure", "listenbrainz_rank_change", "listenbrainz_play_change",
+                "listenbrainz_drag", "composite_score",
+            ])
+
+    if selected_date < max(pd.to_datetime(chart_dates)):
+        compare = composite.merge(
+            chart.loc[chart["chart_date"] == selected_date, [
+                "title", "artist", "position", "next_position", "dropped_out_next_week"
+            ]],
+            on=["title", "artist", "position"],
+            how="left",
+        )
+        compare["rank_error"] = (
+            pd.to_numeric(compare["expected_next_position"], errors="coerce")
+            - pd.to_numeric(compare["next_position"], errors="coerce")
+        ).abs()
+        st.markdown("### ListenBrainz composite backtest detail")
+        _display_df(
+            _format_listenbrainz_composite_columns(compare.sort_values("composite_rank")),
+            ["composite_rank", "title", "artist", "position", "expected_next_position", "next_position", "rank_error", "dropout_risk", "composite_score", "forecast_signal"],
+        )
 
 
 def _build_composite_forecast(chart: pd.DataFrame, selected_date: pd.Timestamp, max_neighbors: int) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -9548,11 +10326,20 @@ Monthly performances use the song's appearances inside the actual calendar month
 
 def render_forecast_lab_tab() -> None:
     st.subheader("Forecast Lab")
-    st.caption("Choose between the historical neighbor forecast, the imported Last.fm play-data view, and the composite model.")
+    st.caption(
+        "Choose a historical chart forecast or a source-specific play-data/composite model. "
+        "Last.fm and ListenBrainz inputs are kept separate and are never added together."
+    )
 
     forecast_mode = st.radio(
         "Forecast mode",
-        ["Historical chart model", "Last.fm play data model", "Composite model"],
+        [
+            "Historical chart model",
+            "Last.fm play data model",
+            "ListenBrainz play data model",
+            "Composite model",
+            "ListenBrainz composite model",
+        ],
         horizontal=True,
         key="forecast_lab_mode",
     )
@@ -9562,8 +10349,16 @@ def render_forecast_lab_tab() -> None:
         _render_lastfm_forecast_lab(top_n)
         return
 
+    if forecast_mode == "ListenBrainz play data model":
+        _render_listenbrainz_forecast_lab(top_n)
+        return
+
     if forecast_mode == "Composite model":
         _render_composite_forecast_lab(top_n)
+        return
+
+    if forecast_mode == "ListenBrainz composite model":
+        _render_listenbrainz_composite_forecast_lab(top_n)
         return
 
     base = load_analytics_base()

@@ -7,3 +7,6 @@ db/Backups/
 
 app_*backup*.py
 lastfm_unmatched_candidates_*.csv
+/.streamlit/secrets.toml
+/data/exports/listenbrainz_forecast.sqlite
+/CLOUDFLARE API TOKENS.txt
