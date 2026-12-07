@@ -4844,9 +4844,9 @@ def _render_listenbrainz_play_data_model(selected_chart_date: str, top_n: int) -
         return
 
     st.caption(
-        "This view uses ListenBrainz weekly aggregates only; Last.fm tables and play counts are not read or combined. "
-        "A large share of the original ListenBrainz archive was submitted through ListenBrainz's Last.fm importer, "
-        "so the source-separated ListenBrainz and Last.fm views should not be treated as statistically independent populations."
+        "This view uses ListenBrainz weekly aggregates. The imported archive includes listening history "
+        "submitted through ListenBrainz's Last.fm importer, so those listens are already represented here; "
+        "no separate Last.fm API data is requested."
     )
     if summary.get("period_from_local") and summary.get("period_to_local"):
         st.caption(
@@ -5335,9 +5335,9 @@ def _render_listenbrainz_composite_forecast_lab(top_n: int) -> None:
     st.markdown("### ListenBrainz Composite Forecast Model")
     st.caption(
         "Combines the historical neighbor forecast, Momentum Index, ListenBrainz rank pressure, and "
-        "ListenBrainz week-over-week movement. This is a source-specific counterpart to the Last.fm "
-        "composite; it does not combine Last.fm counts or scores. The initial ListenBrainz archive "
-        "largely came through the ListenBrainz Last.fm importer, so the two source views are correlated."
+        "ListenBrainz week-over-week movement. The ListenBrainz archive includes listening history "
+        "imported through ListenBrainz's Last.fm importer, so those listens are already represented "
+        "in this source."
     )
 
     chart = load_analytics_base()
@@ -10327,34 +10327,25 @@ Monthly performances use the song's appearances inside the actual calendar month
 def render_forecast_lab_tab() -> None:
     st.subheader("Forecast Lab")
     st.caption(
-        "Choose a historical chart forecast or a source-specific play-data/composite model. "
-        "Last.fm and ListenBrainz inputs are kept separate and are never added together."
+        "Choose a historical chart forecast or a ListenBrainz play-data/composite model. "
+        "ListenBrainz is the play-data source; its archive includes listening history imported "
+        "through ListenBrainz's Last.fm importer."
     )
 
     forecast_mode = st.radio(
         "Forecast mode",
         [
             "Historical chart model",
-            "Last.fm play data model",
             "ListenBrainz play data model",
-            "Composite model",
             "ListenBrainz composite model",
         ],
         horizontal=True,
-        key="forecast_lab_mode",
+        key="forecast_lab_mode_v2",
     )
     top_n = int(st.slider("Top N rows", 5, 100, 25, 5, key="forecast_lab_top_n"))
 
-    if forecast_mode == "Last.fm play data model":
-        _render_lastfm_forecast_lab(top_n)
-        return
-
     if forecast_mode == "ListenBrainz play data model":
         _render_listenbrainz_forecast_lab(top_n)
-        return
-
-    if forecast_mode == "Composite model":
-        _render_composite_forecast_lab(top_n)
         return
 
     if forecast_mode == "ListenBrainz composite model":
