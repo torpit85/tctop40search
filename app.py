@@ -169,7 +169,23 @@ DB_CANDIDATES = [
     BASE_DIR / 'tctop40.sqlite',
     BASE_DIR / 'torreys_corner_top40.sqlite',
 ]
-DB_PATH = next((path for path in DB_CANDIDATES if path.exists()), DB_CANDIDATES[0])
+
+# Streamlit Community Cloud can point to a compact deployment snapshot while
+# local development continues to use the full master database by default.
+try:
+    _deployment_db_setting = str(st.secrets.get("deployment_db_path", "") or "").strip()
+except Exception:
+    _deployment_db_setting = ""
+
+if _deployment_db_setting:
+    _deployment_db_configured_path = Path(_deployment_db_setting).expanduser()
+    DB_PATH = (
+        _deployment_db_configured_path
+        if _deployment_db_configured_path.is_absolute()
+        else BASE_DIR / _deployment_db_configured_path
+    )
+else:
+    DB_PATH = next((path for path in DB_CANDIDATES if path.exists()), DB_CANDIDATES[0])
 
 st.set_page_config(page_title="Torrey's Corner Top 40 Search Engine", layout="wide")
 st.caption(f"Using database: {DB_PATH}")
