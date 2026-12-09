@@ -13554,6 +13554,216 @@ def build_quick_chart_feat(feat_view: str, limit: int = 100) -> pd.DataFrame:
     return pd.DataFrame()
 
 
+@st.cache_data(show_spinner=False, ttl=CACHE_TTL_SECONDS, max_entries=CACHE_MAX_ENTRIES)
+def _quick_metadata_feat_song_table() -> pd.DataFrame:
+    """One row per canonical song with chart performance and stored metadata."""
+    chart = load_analytics_base()
+    if chart.empty or "canonical_song_id" not in chart.columns:
+        return pd.DataFrame()
+
+    conn = get_connection()
+    tables = {
+        row[0]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    if "song_metadata" not in tables:
+        return pd.DataFrame()
+
+    metadata_columns = {
+        row[1] for row in conn.execute('PRAGMA table_info("song_metadata")').fetchall()
+    }
+    wanted = [
+        "release_year", "release_date", "release_year_source", "year_review_status",
+        "year_evidence_type", "genre", "genre_source", "genre_evidence_status",
+    ]
+    selected = [column for column in wanted if column in metadata_columns]
+    if "release_year" not in selected and "genre" not in selected:
+        return pd.DataFrame()
+    metadata = pd.read_sql_query(
+        "SELECT canonical_song_id, " + ", ".join(selected) + " FROM song_metadata",
+        conn,
+    )
+    if metadata.empty:
+        return pd.DataFrame()
+
+    base = chart.copy()
+    base["canonical_song_id"] = pd.to_numeric(base["canonical_song_id"], errors="coerce")
+    base = base.dropna(subset=["canonical_song_id"]).copy()
+    if base.empty:
+        return pd.DataFrame()
+    base["canonical_song_id"] = base["canonical_song_id"].astype("int64")
+    base["chart_date"] = pd.to_datetime(base["chart_date"], errors="coerce")
+    base["position"] = pd.to_numeric(base["position"], errors="coerce")
+    base = base.dropna(subset=["chart_date", "position"])
+    if base.empty:
+        return pd.DataFrame()
+
+    metadata["canonical_song_id"] = pd.to_numeric(metadata["canonical_song_id"], errors="coerce")
+    metadata = metadata.dropna(subset=["canonical_song_id"]).copy()
+    metadata["canonical_song_id"] = metadata["canonical_song_id"].astype("int64")
+    combined = base.merge(metadata, on="canonical_song_id", how="inner", validate="many_to_one")
+    if combined.empty:
+        return pd.DataFrame()
+
+    rows: list[dict[str, object]] = []
+    for canonical_id, group in combined.groupby("canonical_song_id", sort=False):
+        group = group.sort_values(["chart_date", "position", "entry_id"])
+        first = group.iloc[0]
+        peak = pd.to_numeric(group["position"], errors="coerce").min()
+        row: dict[str, object] = {
+            "Canonical ID": int(canonical_id),
+            "Song": _song_mode_value(group["title"]),
+            "Artist": _song_mode_value(group["artist"]),
+            "First Chart Date": group["chart_date"].min(),
+            "Last Chart Date": group["chart_date"].max(),
+            "Debut Position": int(first["position"]),
+            "Peak": int(peak),
+            "Chart Weeks": int(group["entry_id"].nunique()),
+            "Top 10 Weeks": int(group.loc[group["position"].le(10), "entry_id"].nunique()),
+            "#1 Weeks": int(group.loc[group["position"].eq(1), "entry_id"].nunique()),
+        }
+        for column in selected:
+            row[column] = first.get(column)
+        rows.append(row)
+
+    songs = pd.DataFrame(rows)
+    if songs.empty:
+        return songs
+
+    display_map = {
+        "release_year": "Release Year",
+        "release_date": "Release Date",
+        "release_year_source": "Year Source",
+        "year_review_status": "Year Review",
+        "year_evidence_type": "Year Evidence Type",
+        "genre": "Genre",
+        "genre_source": "Genre Source",
+        "genre_evidence_status": "Genre Level",
+    }
+    songs = songs.rename(columns=display_map)
+    # Keep optional metadata fields explicit so older/partial schemas produce
+    # an empty or clearly marked view instead of a missing-column exception.
+    for optional_column in [
+        "Release Year", "Release Date", "Year Source", "Year Review", "Year Evidence Type",
+        "Genre", "Genre Source", "Genre Level",
+    ]:
+        if optional_column not in songs.columns:
+            songs[optional_column] = "—"
+    if "Release Year" in songs.columns:
+        songs["Release Year"] = pd.to_numeric(songs["Release Year"], errors="coerce")
+    if "Genre Level" in songs.columns:
+        songs["Genre Level"] = songs["Genre Level"].map(
+            lambda value: {
+                "track": "Track",
+                "release_fallback": "Release fallback",
+                "artist_fallback": "Artist fallback",
+                "missing": "Missing",
+            }.get(str(value).strip(), str(value).replace("_", " ").title())
+            if value is not None and not pd.isna(value) and str(value).strip() else "—"
+        )
+    for column in ["Release Date", "Year Source", "Year Review", "Year Evidence Type", "Genre", "Genre Source"]:
+        if column in songs.columns:
+            source_col = {
+                "Release Date": "release_date",
+            }.get(column, "")
+            songs[column] = songs[column].map(lambda value, field=source_col: _metadata_display_value(value, field))
+    songs["First Chart Date"] = pd.to_datetime(songs["First Chart Date"], errors="coerce").dt.strftime("%Y-%m-%d")
+    songs["Last Chart Date"] = pd.to_datetime(songs["Last Chart Date"], errors="coerce").dt.strftime("%Y-%m-%d")
+    return songs
+
+
+def build_quick_metadata_feat(feat_view: str, limit: int = 100) -> pd.DataFrame:
+    """Build release-year and evidence-level genre feats without mixing evidence types."""
+    songs = _quick_metadata_feat_song_table()
+    if songs.empty:
+        return pd.DataFrame()
+
+    if feat_view in {"Oldest releases to chart", "Newest releases to chart"}:
+        if "Release Year" not in songs.columns:
+            return pd.DataFrame()
+        out = songs.loc[pd.to_numeric(songs["Release Year"], errors="coerce").notna()].copy()
+        if out.empty:
+            return out
+        out["Release Year"] = pd.to_numeric(out["Release Year"], errors="coerce").astype(int)
+        ascending = feat_view == "Oldest releases to chart"
+        out = out.sort_values(
+            ["Release Year", "Chart Weeks", "Peak", "Song"],
+            ascending=[ascending, False, True, True],
+            kind="mergesort",
+        ).head(limit)
+        columns = [
+            "Release Year", "Release Date", "Year Review", "Year Source", "Song", "Artist",
+            "First Chart Date", "Debut Position", "Peak", "Chart Weeks", "Top 10 Weeks", "#1 Weeks",
+        ]
+        return out[[column for column in columns if column in out.columns]].reset_index(drop=True)
+
+    if feat_view == "Chart performance by release decade":
+        if "Release Year" not in songs.columns:
+            return pd.DataFrame()
+        out = songs.loc[pd.to_numeric(songs["Release Year"], errors="coerce").notna()].copy()
+        if out.empty:
+            return out
+        out["Release Year"] = pd.to_numeric(out["Release Year"], errors="coerce").astype(int)
+        out["Release Decade"] = (out["Release Year"] // 10 * 10).astype(str) + "s"
+        grouped = (
+            out.groupby("Release Decade", dropna=False)
+            .agg(
+                **{
+                    "Distinct Songs": ("Canonical ID", "nunique"),
+                    "Chart Weeks": ("Chart Weeks", "sum"),
+                    "Top 10 Weeks": ("Top 10 Weeks", "sum"),
+                    "#1 Weeks": ("#1 Weeks", "sum"),
+                    "Best Peak": ("Peak", "min"),
+                    "First Release Year": ("Release Year", "min"),
+                    "Last Release Year": ("Release Year", "max"),
+                    "Year Review Statuses": ("Year Review", _quick_join_unique),
+                    "Year Sources": ("Year Source", _quick_join_unique),
+                }
+            )
+            .reset_index()
+        )
+        return grouped.sort_values(["Chart Weeks", "Distinct Songs", "Release Decade"], ascending=[False, False, True]).head(limit).reset_index(drop=True)
+
+    genre_levels = {
+        "Track-level genre performance": "Track",
+        "Release-level genre fallback performance": "Release fallback",
+        "Artist-level genre fallback performance": "Artist fallback",
+    }
+    if feat_view in genre_levels:
+        required = {"Genre", "Genre Level"}
+        if not required.issubset(songs.columns):
+            return pd.DataFrame()
+        evidence_level = genre_levels[feat_view]
+        out = songs.loc[
+            songs["Genre Level"].eq(evidence_level)
+            & songs["Genre"].notna()
+            & songs["Genre"].astype(str).str.strip().ne("")
+            & songs["Genre"].ne("—")
+        ].copy()
+        if out.empty:
+            return out
+        grouped = (
+            out.groupby("Genre", dropna=False)
+            .agg(
+                **{
+                    "Distinct Songs": ("Canonical ID", "nunique"),
+                    "Chart Weeks": ("Chart Weeks", "sum"),
+                    "Top 10 Weeks": ("Top 10 Weeks", "sum"),
+                    "#1 Weeks": ("#1 Weeks", "sum"),
+                    "Best Peak": ("Peak", "min"),
+                    "Average Peak": ("Peak", "mean"),
+                    "Genre Sources": ("Genre Source", _quick_join_unique),
+                }
+            )
+            .reset_index()
+        )
+        grouped["Average Peak"] = pd.to_numeric(grouped["Average Peak"], errors="coerce").round(2)
+        grouped.insert(0, "Evidence Level", evidence_level)
+        return grouped.sort_values(["Chart Weeks", "Distinct Songs", "Genre"], ascending=[False, False, True]).head(limit).reset_index(drop=True)
+
+    return pd.DataFrame()
+
+
 QUICK_CHART_FEAT_CATEGORIES: dict[str, list[str]] = {
     "Peak & Debut": [
         "Debuted at #1 and held for multiple weeks",
@@ -13610,8 +13820,175 @@ QUICK_CHART_FEAT_CATEGORIES: dict[str, list[str]] = {
         "Weeks with most unchanged songs",
         "Weeks with largest total movement",
     ],
+    "Metadata": [
+        "Oldest releases to chart",
+        "Newest releases to chart",
+        "Chart performance by release decade",
+        "Track-level genre performance",
+        "Release-level genre fallback performance",
+        "Artist-level genre fallback performance",
+    ],
 }
 
+
+
+
+@st.cache_data(show_spinner=False, ttl=CACHE_TTL_SECONDS, max_entries=CACHE_MAX_ENTRIES)
+def _quick_chart_feat_metadata_index() -> tuple[dict[str, int], dict[str, int], dict[int, dict[str, object]]]:
+    """Build safe chart-display-to-canonical metadata lookups for Chart Feats.
+
+    Song + artist pairs are mapped only when they identify exactly one canonical
+    song. Title-only fallback is allowed only when the title is globally unique.
+    Ambiguous identities are deliberately left unmatched rather than guessed.
+    """
+    chart = load_analytics_base()
+    if chart.empty or not {"canonical_song_id", "title", "artist"}.issubset(chart.columns):
+        return {}, {}, {}
+
+    pair_ids: dict[str, set[int]] = {}
+    title_ids: dict[str, set[int]] = {}
+    for row in chart[["canonical_song_id", "title", "artist"]].itertuples(index=False, name=None):
+        raw_id, title, artist = row
+        if pd.isna(raw_id) or title is None:
+            continue
+        try:
+            canonical_id = int(raw_id)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        title_key = normalize_search_text(title)
+        artist_key = normalize_search_text(artist)
+        if not title_key:
+            continue
+        title_ids.setdefault(title_key, set()).add(canonical_id)
+        if artist_key:
+            pair_ids.setdefault(f"{title_key}||{artist_key}", set()).add(canonical_id)
+
+    pair_lookup = {key: next(iter(ids)) for key, ids in pair_ids.items() if len(ids) == 1}
+    title_lookup = {key: next(iter(ids)) for key, ids in title_ids.items() if len(ids) == 1}
+
+    conn = get_connection()
+    tables = {
+        row[0]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    if "song_metadata" not in tables:
+        return pair_lookup, title_lookup, {}
+
+    metadata_columns = {
+        row[1] for row in conn.execute('PRAGMA table_info("song_metadata")').fetchall()
+    }
+    preferred_columns = [
+        "release_year",
+        "release_year_source",
+        "year_review_status",
+        "genre",
+        "genre_source",
+        "genre_evidence_status",
+    ]
+    selected_columns = [column for column in preferred_columns if column in metadata_columns]
+    if not selected_columns:
+        return pair_lookup, title_lookup, {}
+
+    select_sql = ", ".join(["canonical_song_id", *selected_columns])
+    rows = conn.execute(f"SELECT {select_sql} FROM song_metadata").fetchall()
+    metadata_by_id: dict[int, dict[str, object]] = {}
+    for row in rows:
+        values = dict(row)
+        try:
+            canonical_id = int(values.pop("canonical_song_id"))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        metadata_by_id[canonical_id] = values
+    return pair_lookup, title_lookup, metadata_by_id
+
+
+def _quick_feat_metadata_values(song: object, artist: object) -> dict[str, str]:
+    pair_lookup, title_lookup, metadata_by_id = _quick_chart_feat_metadata_index()
+    title_key = normalize_search_text(song)
+    artist_key = normalize_search_text(artist)
+    if not title_key:
+        canonical_id = None
+    else:
+        canonical_id = pair_lookup.get(f"{title_key}||{artist_key}") if artist_key else None
+        if canonical_id is None:
+            canonical_id = title_lookup.get(title_key)
+    metadata = metadata_by_id.get(canonical_id, {}) if canonical_id is not None else {}
+
+    def display(field: str) -> str:
+        value = _metadata_display_value(metadata.get(field), field)
+        if field == "genre_evidence_status" and value != "—":
+            return {
+                "track": "Track",
+                "release_fallback": "Release fallback",
+                "artist_fallback": "Artist fallback",
+                "missing": "Missing",
+            }.get(value, value.replace("_", " ").title())
+        return value
+
+    return {
+        "Release Year": display("release_year"),
+        "Year Review": display("year_review_status"),
+        "Year Source": display("release_year_source"),
+        "Genre": display("genre"),
+        "Genre Level": display("genre_evidence_status"),
+        "Genre Source": display("genre_source"),
+    }
+
+
+def _attach_quick_chart_feat_metadata(df: pd.DataFrame) -> pd.DataFrame:
+    """Append metadata to unambiguous single-song rows in a Chart Feats result."""
+    if df.empty:
+        return df
+
+    # The first pair is the standard single-song row. The second pair is used by
+    # the "Songs blocked at #2" feat, which compares two separate songs.
+    pair_specs = [
+        ("Song", "Artist", ""),
+        ("song", "artist", ""),
+        ("Blocked Song", "Blocked Artist", "Blocked "),
+        ("Blocker Song", "Blocker Artist", "Blocker "),
+    ]
+    usable_pairs = [
+        (song_col, artist_col, prefix)
+        for song_col, artist_col, prefix in pair_specs
+        if song_col in df.columns and artist_col in df.columns
+    ]
+    if not usable_pairs:
+        return df
+
+    out = df.copy()
+    for song_col, artist_col, prefix in usable_pairs:
+        fields = ["Release Year", "Year Review", "Year Source", "Genre", "Genre Level", "Genre Source"]
+        values = [
+            _quick_feat_metadata_values(song, artist)
+            for song, artist in zip(out[song_col].tolist(), out[artist_col].tolist())
+        ]
+        for field in fields:
+            column_name = f"{prefix}{field}" if prefix else field
+            out[column_name] = [item[field] for item in values]
+    return out
+
+
+def _display_quick_chart_feat_table(df: pd.DataFrame, columns: list[str] | None = None) -> None:
+    """Display a Chart Feats table with its available song metadata fields."""
+    enriched = _attach_quick_chart_feat_metadata(df)
+    metadata_columns = [
+        column for column in enriched.columns
+        if column in {
+            "Release Year", "Year Review", "Year Source", "Genre", "Genre Level", "Genre Source",
+            "Blocked Release Year", "Blocked Year Review", "Blocked Year Source", "Blocked Genre", "Blocked Genre Level", "Blocked Genre Source",
+            "Blocker Release Year", "Blocker Year Review", "Blocker Year Source", "Blocker Genre", "Blocker Genre Level", "Blocker Genre Source",
+        }
+    ]
+    if metadata_columns:
+        st.caption(
+            "Song metadata is appended where a chart-feat row identifies one unambiguous canonical song. "
+            "Year review and genre evidence level remain separate; artist-level genre fallbacks are labeled. "
+            "Rows without an unambiguous metadata match show —."
+        )
+        if columns is not None:
+            columns = list(dict.fromkeys([*columns, *metadata_columns]))
+    _display_df(enriched, columns)
 
 
 def _quick_chart_feat_year_options() -> list[str]:
@@ -13706,25 +14083,44 @@ def render_quick_chart_feats() -> None:
         )
         st.caption("All years sorts latest-to-earliest; selected years sort earliest-to-latest.")
 
+    if feat_category == "Metadata":
+        st.markdown(f"**{feat_view}**")
+        if feat_view == "Track-level genre performance":
+            st.caption("Uses only song-level track genre evidence. Release-level and artist-level fallback genres are excluded from this view.")
+        elif feat_view == "Release-level genre fallback performance":
+            st.caption("Uses release-level genre fallback only; these values are not treated as track-level classifications.")
+        elif feat_view == "Artist-level genre fallback performance":
+            st.caption("Uses artist-level genre fallback only; these values describe the artist, not necessarily the individual track.")
+        elif feat_view in {"Oldest releases to chart", "Newest releases to chart"}:
+            st.caption("Release year, review status, and source are shown together so provisional and manually verified years remain distinguishable.")
+        else:
+            st.caption("Groups chart performance by the song's original release decade. Songs without a stored release year are excluded.")
+        metadata_feat_table = build_quick_metadata_feat(feat_view, limit)
+        if metadata_feat_table.empty:
+            st.info("No matching metadata-backed chart feats are available for this view.")
+        else:
+            _display_df(metadata_feat_table)
+        return
+
     if feat_view == "Songs gaining from a selected position to #1":
         start_position = st.slider("Starting position", 2, 40, 2, 1, key="quick_to_num1_start")
         st.markdown(f"**Songs gaining from #{start_position} to #1**")
-        _display_df(build_quick_from_position_to_num1(start_position, limit))
+        _display_quick_chart_feat_table(build_quick_from_position_to_num1(start_position, limit))
     elif feat_view == "Songs falling from #1 to a selected position":
         target_position = st.slider("Ending position", 2, 40, 2, 1, key="quick_from_num1_end")
         st.markdown(f"**Songs falling from #1 to #{target_position}**")
-        _display_df(build_quick_from_num1_to_position(target_position, limit))
+        _display_quick_chart_feat_table(build_quick_from_num1_to_position(target_position, limit))
     elif feat_view == "Most consecutive weeks at #1 by year":
         st.markdown("**Most consecutive weeks at #1 by year**")
-        _display_df(build_quick_num1_runs_by_year())
+        _display_quick_chart_feat_table(build_quick_num1_runs_by_year())
     elif feat_view == "Songs debuting at X position that eventually reached #1":
         debut_position = st.slider("Debut position", 1, 40, 1, 1, key="quick_debut_to_num1_start")
         st.markdown(f"**Songs debuting at #{debut_position} that eventually reached #1**")
-        _display_df(build_quick_debut_position_to_num1(debut_position, limit))
+        _display_quick_chart_feat_table(build_quick_debut_position_to_num1(debut_position, limit))
     elif feat_view == "Artist-exclusive Top 2–5":
         st.markdown("**Artist-exclusive Top 2–5**")
         st.caption("Top 2 means an artist appears on both #1 and #2; Top 3 means #1–#3 only; Top 4 means #1–#4 only; Top 5 means #1–#5. Lead and featured/GUEST appearances count.")
-        _display_df(build_quick_artist_exclusive_top25(limit))
+        _display_quick_chart_feat_table(build_quick_artist_exclusive_top25(limit))
     elif feat_view == "Showing Life":
         showing_life_view = st.radio(
             "Showing Life view",
@@ -13747,7 +14143,7 @@ def render_quick_chart_feats() -> None:
             else:
                 table = showing_life.sort_values(["showing_life_date", "song", "artist"], ascending=[False, True, True]).head(limit)
                 st.caption("All Showing Life Gain events, including strict matches and near-misses.")
-            _display_df(table, [
+            _display_quick_chart_feat_table(table, [
                 "song", "artist", "showing_life_date", "from_position", "showing_life_position",
                 "gain", "weeks_after_debut", "debut_date", "debut_position", "initial_peak",
                 "collapse_date", "ultimate_peak", "ultimate_peak_date", "fail_count", "failures",
@@ -13781,7 +14177,7 @@ def render_quick_chart_feats() -> None:
             feat_df = _filter_quick_chart_feat_year(feat_df, selected_year)
         if feat_view == "#1 songs during holiday weeks":
             st.caption("Holiday week = the Monday-Sunday calendar week containing one or more tracked major U.S. holidays.")
-        _display_df(feat_df)
+        _display_quick_chart_feat_table(feat_df)
 
 
 
