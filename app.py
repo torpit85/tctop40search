@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import json
 import os
 import sqlite3
 import re
@@ -10826,6 +10827,330 @@ def render_week_browser_tab() -> None:
     else:
         st.info("No chart weeks are available in the database.")
 
+
+def _metadata_display_value(value: object, field_name: str = "") -> str:
+    """Format scalar, date, and JSON-encoded metadata values for the detail view."""
+    if value is None:
+        return "—"
+    try:
+        if pd.isna(value):
+            return "—"
+    except (TypeError, ValueError):
+        pass
+
+    text = str(value).strip()
+    if not text:
+        return "—"
+
+    # SQLite/Pandas can promote an integer column to float when a source row is
+    # missing a value. Keep years and integer scores readable (1990, not 1990.0).
+    if re.fullmatch(r"[+-]?\d+\.0+", text):
+        try:
+            text = str(int(float(text)))
+        except (TypeError, ValueError, OverflowError):
+            pass
+
+    # Apple dates may arrive as full ISO timestamps, while other providers may
+    # supply year-only values. Preserve year-only evidence and trim timestamps
+    # to an actual calendar date for release-date fields.
+    if field_name == "release_date" and re.match(r"^\d{4}-\d{2}-\d{2}", text):
+        return text[:10]
+    if field_name in {"checked_at", "fetched_at", "updated_at"} and re.match(r"^\d{4}-\d{2}-\d{2}[T ]", text):
+        try:
+            stamp = pd.to_datetime(text, utc=True, errors="raise")
+            return stamp.strftime("%Y-%m-%d %H:%M UTC")
+        except (TypeError, ValueError):
+            return text.replace("T", " ")[:19]
+
+    if text[:1] in {"[", "{"}:
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, list):
+                return ", ".join(str(item) for item in parsed if item not in (None, ""))
+            if isinstance(parsed, dict):
+                return "; ".join(f"{key}: {value}" for key, value in parsed.items())
+        except (TypeError, ValueError, json.JSONDecodeError):
+            pass
+    return text
+
+
+@st.cache_data(show_spinner=False, ttl=CACHE_TTL_SECONDS, max_entries=CACHE_MAX_ENTRIES)
+def load_song_metadata(canonical_song_id: int) -> tuple[dict[str, object] | None, pd.DataFrame, bool]:
+    """Load one canonical song's normalized metadata and per-source evidence."""
+    conn = get_connection()
+    tables = {
+        row[0]
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()
+    }
+    if "song_metadata" not in tables:
+        return None, pd.DataFrame(), False
+
+    metadata_row = conn.execute(
+        "SELECT * FROM song_metadata WHERE canonical_song_id = ?",
+        (int(canonical_song_id),),
+    ).fetchone()
+    metadata = dict(metadata_row) if metadata_row is not None else None
+
+    if "song_metadata_evidence" in tables:
+        evidence = pd.read_sql_query(
+            """
+            SELECT *
+            FROM song_metadata_evidence
+            WHERE canonical_song_id = ?
+            ORDER BY source_name
+            """,
+            conn,
+            params=(int(canonical_song_id),),
+        )
+    else:
+        evidence = pd.DataFrame()
+
+    return metadata, evidence, True
+
+
+def _metadata_field_table(
+    metadata: dict[str, object],
+    fields: list[tuple[str, str]],
+) -> pd.DataFrame:
+    rows = []
+    for label, column in fields:
+        if column in metadata:
+            value = _metadata_display_value(metadata.get(column), column)
+            if value != "—":
+                rows.append({"Field": label, "Value": value})
+    return pd.DataFrame(rows, columns=["Field", "Value"])
+
+
+def _render_song_metadata_detail(canonical_song_id: int) -> None:
+    metadata, evidence, metadata_table_exists = load_song_metadata(canonical_song_id)
+
+    if not metadata_table_exists:
+        st.warning(
+            "This database does not contain the song_metadata table. "
+            "The metadata deployment copy may need to be rebuilt."
+        )
+        return
+
+    if metadata is None:
+        st.info("No metadata record has been created for this canonical song yet.")
+    else:
+        release_year = _metadata_display_value(metadata.get("release_year"))
+        release_date = _metadata_display_value(metadata.get("release_date"), "release_date")
+        year_status = _metadata_display_value(metadata.get("year_review_status"))
+        lookup_status = _metadata_display_value(metadata.get("lookup_status"))
+        genre = _metadata_display_value(metadata.get("genre"))
+
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Release year", release_year)
+        k2.metric("Release date", release_date)
+        k3.metric("Year review", year_status)
+        k4.metric("Lookup status", lookup_status)
+
+        st.markdown("#### Release-year evidence")
+        release_fields = [
+            ("Release year", "release_year"),
+            ("Release date", "release_date"),
+            ("Review status", "year_review_status"),
+            ("Evidence type", "year_evidence_type"),
+            ("Evidence summary", "year_evidence_summary"),
+            ("Source", "release_year_source"),
+            ("Recording identification", "recording_identification_status"),
+        ]
+        release_table = _metadata_field_table(metadata, release_fields)
+        if release_table.empty:
+            st.info("No release-year evidence fields are populated for this song.")
+        else:
+            _display_df(release_table)
+
+        release_source_url = str(metadata.get("release_year_source_url") or "").strip()
+        if release_source_url.startswith(("https://", "http://")):
+            st.link_button("Open release-year source", release_source_url)
+
+        st.markdown("#### Genre evidence")
+        st.caption(
+            "Track, release, and artist-level genre evidence are kept separate. "
+            "Artist-level tags are not presented as track-level classifications."
+        )
+        genre_fields = [
+            ("Curated genre", "genre"),
+            ("Genre list", "genres"),
+            ("Genre evidence status", "genre_evidence_status"),
+            ("Genre source", "genre_source"),
+            ("Track genre", "track_genre"),
+            ("Track genres", "track_genres"),
+            ("Track genre sources", "track_genre_sources"),
+            ("Release genre", "release_genre"),
+            ("Release genres", "release_genres"),
+            ("Release genre sources", "release_genre_sources"),
+            ("Release styles", "release_styles"),
+            ("Artist genre", "artist_genre"),
+            ("Artist genres", "artist_genres"),
+            ("Artist genre sources", "artist_genre_sources"),
+        ]
+        genre_table = _metadata_field_table(metadata, genre_fields)
+        if genre_table.empty:
+            st.info("No genre evidence fields are populated for this song.")
+        else:
+            _display_df(genre_table)
+
+        with st.expander("Recording match and review details"):
+            match_fields = [
+                ("Lookup status", "lookup_status"),
+                ("Metadata source", "metadata_source"),
+                ("Sources checked", "metadata_sources_checked"),
+                ("Matched title", "matched_title"),
+                ("Matched artist", "matched_artist"),
+                ("Match score", "match_score"),
+                ("Artist-credit status", "artist_credit_status"),
+                ("Artist-credit details", "artist_credit_details"),
+                ("Full source matches", "source_full_match_count"),
+                ("Partial source matches", "source_partial_match_count"),
+                ("No-match sources", "source_none_match_count"),
+                ("MusicBrainz recording ID", "musicbrainz_recording_id"),
+                ("MusicBrainz recording URL", "musicbrainz_recording_url"),
+                ("Last fetched", "fetched_at"),
+                ("Last updated", "updated_at"),
+            ]
+            match_table = _metadata_field_table(metadata, match_fields)
+            if not match_table.empty:
+                _display_df(match_table)
+            lookup_note = _metadata_display_value(metadata.get("lookup_note"))
+            if lookup_note != "—":
+                st.markdown("**Lookup note**")
+                st.write(lookup_note)
+
+            recording_url = str(metadata.get("musicbrainz_recording_url") or "").strip()
+            if recording_url.startswith(("https://", "http://")):
+                st.link_button("Open MusicBrainz recording", recording_url)
+
+    st.markdown("#### Source-by-source evidence")
+    if evidence.empty:
+        st.info("No individual source-evidence rows are stored for this song.")
+        return
+
+    # Keep the always-visible comparison compact. The former all-fields table
+    # was too wide for typical browser windows and hid its right-hand columns.
+    summary_columns = [
+        ("source_name", "Source"),
+        ("source_status", "Status"),
+        ("matched_title", "Matched title"),
+        ("matched_artist", "Matched artist"),
+        ("release_year", "Year"),
+        ("release_date", "Release date"),
+        ("genre", "Genre"),
+        ("match_score", "Match score"),
+    ]
+    evidence_summary = pd.DataFrame()
+    for source_column, display_column in summary_columns:
+        if source_column in evidence.columns:
+            evidence_summary[display_column] = evidence[source_column].map(
+                lambda value, field=source_column: _metadata_display_value(value, field)
+            )
+
+    # Keep the narrow comparison table readable while retaining the exact
+    # provider/source name in each expandable evidence panel below.
+    compact_source_names = {
+        "Apple iTunes Search API": "Apple iTunes",
+    }
+    if "Source" in evidence_summary.columns:
+        evidence_summary["Source"] = evidence_summary["Source"].replace(compact_source_names)
+
+    summary_config = {
+        "Source": st.column_config.TextColumn("Source", width="medium"),
+        "Status": st.column_config.TextColumn("Status", width="small"),
+        "Matched title": st.column_config.TextColumn("Matched title", width="medium"),
+        "Matched artist": st.column_config.TextColumn("Matched artist", width="medium"),
+        "Year": st.column_config.TextColumn("Year", width="small"),
+        "Release date": st.column_config.TextColumn("Release date", width="small"),
+        "Genre": st.column_config.TextColumn("Genre", width="medium"),
+        "Match score": st.column_config.TextColumn("Match score", width="small"),
+    }
+    st.dataframe(
+        evidence_summary,
+        width="stretch",
+        hide_index=True,
+        column_config=summary_config,
+    )
+    st.caption("Expand an individual source below to inspect its full evidence and attribution.")
+
+    detail_fields = [
+        ("Collection / release", "collection_name"),
+        ("Styles", "styles"),
+        ("Candidates checked", "candidate_count"),
+        ("Artist-credit match", "artist_match_status"),
+        ("Matched credited artists", "matched_credit_artists"),
+        ("Missing credited artists", "missing_credit_artists"),
+        ("Year evidence type", "year_evidence_type"),
+        ("Genre evidence level", "genre_evidence_level"),
+        ("Checked at", "checked_at"),
+        ("Matching version", "matching_version"),
+        ("Raw genre tags", "genre_tags_raw"),
+        ("Search terms", "search_terms"),
+        ("Source note", "note"),
+    ]
+    for row in evidence.to_dict(orient="records"):
+        source_name = _metadata_display_value(row.get("source_name"))
+        source_status = _metadata_display_value(row.get("source_status"))
+        with st.expander(f"{source_name} · {source_status}"):
+            detail_table = _metadata_field_table(row, detail_fields)
+            if detail_table.empty:
+                st.info("No additional detail is stored for this source.")
+            else:
+                _display_df(detail_table)
+
+            source_url = str(row.get("source_url") or "").strip()
+            if source_url.startswith(("https://", "http://")):
+                st.link_button(f"Open {source_name} source", source_url)
+
+
+def render_song_metadata_tab() -> None:
+    st.subheader("Song metadata")
+    st.caption(
+        "Browse the enriched metadata attached to a canonical song, including "
+        "release-year review, distinct genre evidence levels, recording-match details, "
+        "and the underlying source records."
+    )
+    st.info(
+        "Release-year and genre evidence are evaluated separately. Last.fm contributes "
+        "genre/tag evidence only; it is not used to assign original release years."
+    )
+
+    song_term = st.text_input(
+        "Find song or artist",
+        placeholder="Type part of a title or artist",
+        key="metadata_song_term",
+    )
+    if not song_term.strip():
+        st.info("Enter part of a song title or artist to view its metadata.")
+        return
+
+    candidates = canonical_song_matches(song_term)
+    if candidates.empty:
+        st.info("No canonical songs matched that search.")
+        return
+
+    display_options: dict[str, int] = {}
+    for row in candidates.itertuples(index=False):
+        peak = _safe_int(row.peak)
+        peak_label = f"#{peak}" if peak is not None else "—"
+        display_label = (
+            f"{row.canonical_title} — {row.canonical_artist} | "
+            f"peak {peak_label} | {int(row.chart_weeks)} weeks | "
+            f"ID {int(row.canonical_song_id)}"
+        )
+        display_options[display_label] = int(row.canonical_song_id)
+
+    selected_label = st.selectbox(
+        "Choose a canonical song",
+        list(display_options.keys()),
+        key="metadata_song_pick",
+    )
+    selected_song_id = display_options[selected_label]
+    _render_song_metadata_detail(selected_song_id)
+
+
 def render_song_history_tab() -> None:
     st.subheader("Canonical song history")
     song_term = st.text_input("Find song or artist", placeholder="Type part of a title or artist", key="song_term")
@@ -14448,6 +14773,7 @@ def main() -> None:
             "Week browser",
             "Year-End charts",
             "Canonical song history",
+            "Song metadata",
             "Artist history",
             "Chart Recap Generator",
             "Rivalries / Head-to-Head",
@@ -14489,6 +14815,8 @@ def main() -> None:
         render_year_end_charts_tab()
     elif main_section == "Canonical song history":
         render_song_history_tab()
+    elif main_section == "Song metadata":
+        render_song_metadata_tab()
     elif main_section == "Artist history":
         render_artist_history_tab()
     elif main_section == "Chart Recap Generator":
