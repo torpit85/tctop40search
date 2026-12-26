@@ -8662,6 +8662,7 @@ def load_year_end_chart(year: int) -> pd.DataFrame:
             yee.position AS Position,
             COALESCE(NULLIF(cs.canonical_title, ''), yee.song_title_display) AS Song,
             COALESCE(NULLIF(cs.canonical_full_artist, ''), NULLIF(cs.canonical_artist, ''), yee.full_artist_display) AS Artist,
+            yee.points AS "Year-End Points",
             wypd.year_peak AS "Year Peak",
             wypd.date_hit_year_peak AS "Date Hit Year Peak",
             yee.source_file AS source_file,
@@ -9005,6 +9006,7 @@ def render_year_end_charts_tab() -> None:
 
     df = load_year_end_chart(int(year))
     st.markdown(f"### {int(year)} Year-End chart")
+    st.caption("Year-End Points determine the annual ranking score. Year Peak shows the song's best weekly chart position during that calendar year.")
     if df.empty:
         st.info("No rows found for that year.")
         return
@@ -9030,7 +9032,7 @@ def render_year_end_charts_tab() -> None:
         "source_row": "Source row",
     })
 
-    base_cols = ["Position", "Song", "Artist", "Year Peak", "Date Hit Year Peak"]
+    base_cols = ["Position", "Song", "Artist", "Year-End Points", "Year Peak", "Date Hit Year Peak"]
     source_cols = ["Source file", "Source row"]
     cols = [c for c in base_cols + (source_cols if show_source else []) if c in display.columns]
     _ye_display_df(display[cols])
