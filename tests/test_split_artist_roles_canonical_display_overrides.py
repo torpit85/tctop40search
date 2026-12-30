@@ -98,6 +98,11 @@ def main() -> int:
     for key, (title, artist) in expected.items():
         row = after["targets"][key]
         assert row is not None, f"Missing canonical group {key}"
+        assert row["canonical_song_id"] == original["targets"][key]["canonical_song_id"], (
+            f"Canonical ID changed for {key}: "
+            f"{original['targets'][key]['canonical_song_id']} -> "
+            f"{row['canonical_song_id']}"
+        )
         assert (row["canonical_title"], row["canonical_artist"]) == (title, artist), (
             f"Wrong display for {key}: {row}"
         )
