@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import datetime as dt
 import re
 import shutil
@@ -168,6 +169,164 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
         ("canonical_featured_artist", "TEXT"),
     ]:
         ensure_column(conn, "canonical_song", col, decl)
+
+    # Durable, approved display-name overrides are keyed by canonical_group_key,
+    # which the preserving-ID refresh retains. No foreign key is used because
+    # canonical_song is deleted/rebuilt during rollups.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS canonical_song_display_override (
+            canonical_group_key TEXT PRIMARY KEY,
+            canonical_song_id INTEGER,
+            canonical_title TEXT NOT NULL,
+            canonical_artist TEXT NOT NULL,
+            canonical_full_artist TEXT,
+            canonical_lead_artist TEXT,
+            canonical_featured_artist TEXT,
+            source TEXT NOT NULL,
+            source_url TEXT,
+            rationale TEXT NOT NULL,
+            approval_reference TEXT NOT NULL,
+            approval_status TEXT NOT NULL CHECK (approval_status = 'APPROVED'),
+            active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+
+
+def load_canonical_song_display_overrides(
+    conn: sqlite3.Connection, override_path: Path
+) -> int:
+    """Load only explicitly approved canonical display overrides from a CSV registry."""
+    if not override_path.exists():
+        return 0
+
+    required = {
+        "canonical_group_key", "canonical_title", "canonical_artist",
+        "source", "rationale", "approval_reference", "approval_status",
+    }
+    with override_path.open("r", encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        missing = required - set(reader.fieldnames or [])
+        if missing:
+            raise ValueError(
+                f"Display override file is missing required columns: {sorted(missing)}"
+            )
+
+        rows = []
+        for line_number, row in enumerate(reader, start=2):
+            approval_status = (row.get("approval_status") or "").strip().upper()
+            active_text = (row.get("active") or "1").strip()
+            if active_text not in {"0", "1"}:
+                raise ValueError(
+                    f"Invalid active flag on display override CSV line {line_number}: {active_text!r}"
+                )
+            if approval_status != "APPROVED":
+                raise ValueError(
+                    f"Refusing non-approved display override on CSV line {line_number}."
+                )
+
+            key = (row.get("canonical_group_key") or "").strip()
+            title = (row.get("canonical_title") or "").strip()
+            artist = (row.get("canonical_artist") or "").strip()
+            if not key or not title or not artist:
+                raise ValueError(
+                    f"Display override CSV line {line_number} has an empty key/title/artist."
+                )
+
+            rows.append({
+                "canonical_group_key": key,
+                "canonical_song_id": int(row["canonical_song_id"]) if (row.get("canonical_song_id") or "").strip() else None,
+                "canonical_title": title,
+                "canonical_artist": artist,
+                "canonical_full_artist": (row.get("canonical_full_artist") or artist).strip(),
+                "canonical_lead_artist": (row.get("canonical_lead_artist") or artist).strip(),
+                "canonical_featured_artist": (row.get("canonical_featured_artist") or "").strip(),
+                "source": (row.get("source") or "").strip(),
+                "source_url": (row.get("source_url") or "").strip(),
+                "rationale": (row.get("rationale") or "").strip(),
+                "approval_reference": (row.get("approval_reference") or "").strip(),
+                "approval_status": approval_status,
+                "active": int(active_text),
+            })
+
+    if len({row["canonical_group_key"] for row in rows}) != len(rows):
+        raise ValueError("Duplicate canonical_group_key values in display override CSV.")
+
+    conn.executemany(
+        """
+        INSERT INTO canonical_song_display_override (
+            canonical_group_key, canonical_song_id, canonical_title, canonical_artist,
+            canonical_full_artist, canonical_lead_artist, canonical_featured_artist,
+            source, source_url, rationale, approval_reference, approval_status, active
+        ) VALUES (
+            :canonical_group_key, :canonical_song_id, :canonical_title, :canonical_artist,
+            :canonical_full_artist, :canonical_lead_artist, :canonical_featured_artist,
+            :source, :source_url, :rationale, :approval_reference, :approval_status, :active
+        )
+        ON CONFLICT(canonical_group_key) DO UPDATE SET
+            canonical_song_id = excluded.canonical_song_id,
+            canonical_title = excluded.canonical_title,
+            canonical_artist = excluded.canonical_artist,
+            canonical_full_artist = excluded.canonical_full_artist,
+            canonical_lead_artist = excluded.canonical_lead_artist,
+            canonical_featured_artist = excluded.canonical_featured_artist,
+            source = excluded.source,
+            source_url = excluded.source_url,
+            rationale = excluded.rationale,
+            approval_reference = excluded.approval_reference,
+            approval_status = excluded.approval_status,
+            active = excluded.active,
+            updated_at = CURRENT_TIMESTAMP
+        """,
+        rows,
+    )
+    return len(rows)
+
+
+def apply_canonical_song_display_overrides(conn: sqlite3.Connection) -> int:
+    """Reapply approved display overrides after either canonical rollup path."""
+    overrides = conn.execute(
+        """
+        SELECT canonical_group_key, canonical_title, canonical_artist,
+               canonical_full_artist, canonical_lead_artist, canonical_featured_artist
+        FROM canonical_song_display_override
+        WHERE active = 1 AND approval_status = 'APPROVED'
+        ORDER BY canonical_group_key
+        """
+    ).fetchall()
+
+    applied = 0
+    for row in overrides:
+        key = row["canonical_group_key"]
+        match_count = conn.execute(
+            "SELECT COUNT(*) FROM canonical_song WHERE canonical_group_key = ?",
+            (key,),
+        ).fetchone()[0]
+        if match_count != 1:
+            raise RuntimeError(
+                f"Approved display override {key!r} matched {match_count} canonical rows; "
+                "refusing to continue."
+            )
+
+        conn.execute(
+            """
+            UPDATE canonical_song
+            SET canonical_title = ?,
+                canonical_artist = ?,
+                canonical_full_artist = ?,
+                canonical_lead_artist = ?,
+                canonical_featured_artist = ?
+            WHERE canonical_group_key = ?
+            """
+            ,
+            (row["canonical_title"], row["canonical_artist"], row["canonical_full_artist"],
+             row["canonical_lead_artist"], row["canonical_featured_artist"], key),
+        )
+        applied += 1
+    return applied
 
 
 def populate_artist_role_columns(conn: sqlite3.Connection) -> int:
@@ -809,6 +968,45 @@ def rederive_markers(conn: sqlite3.Connection) -> None:
         previous_week_songs = week_song_ids
 
 
+
+def assert_force_rebuild_safe(conn: sqlite3.Connection) -> None:
+    """Refuse destructive ID rebuilds when other tables reference canonical IDs."""
+    protected_tables = {"entry", "canonical_song", "song_alias", "canonical_song_display_override"}
+    blockers: list[tuple[str, int]] = []
+    table_rows = conn.execute(
+        """
+        SELECT name
+        FROM sqlite_master
+        WHERE type = 'table'
+          AND name NOT LIKE 'sqlite_%'
+        ORDER BY name
+        """
+    ).fetchall()
+
+    for (table_name,) in table_rows:
+        if table_name in protected_tables:
+            continue
+        escaped_name = table_name.replace('"', '""')
+        columns = {
+            row[1] for row in conn.execute(f'PRAGMA table_info("{escaped_name}")')
+        }
+        if "canonical_song_id" not in columns:
+            continue
+        count = conn.execute(
+            f'SELECT COUNT(*) FROM "{escaped_name}" WHERE canonical_song_id IS NOT NULL'
+        ).fetchone()[0]
+        if count:
+            blockers.append((table_name, int(count)))
+
+    if blockers:
+        detail = ", ".join(f"{name}={count:,}" for name, count in blockers)
+        raise SystemExit(
+            "--force-rebuild-canonical refused: existing tables contain canonical_song_id "
+            f"references ({detail}). This option can renumber IDs and orphan related metadata. "
+            "Use the preserving-ID refresh path, or prepare a separately reviewed full remapping migration."
+        )
+
+
 def print_preview(conn: sqlite3.Connection, limit: int) -> None:
     rows = conn.execute(
         """
@@ -835,6 +1033,7 @@ def main() -> None:
         )
     )
     parser.add_argument("--db", type=Path, default=DEFAULT_DB, help="Path to SQLite database")
+    parser.add_argument("--display-overrides", type=Path, default=Path("db/canonical_song_display_overrides.csv"), help="CSV registry of approved canonical display overrides")
     parser.add_argument("--dry-run", action="store_true", help="Preview splits without writing changes")
     parser.add_argument("--preview-limit", type=int, default=25, help="How many rows to show in dry-run preview")
     parser.add_argument(
@@ -857,6 +1056,9 @@ def main() -> None:
     conn.row_factory = sqlite3.Row
 
     try:
+        if not args.dry_run and args.force_rebuild_canonical:
+            assert_force_rebuild_safe(conn)
+
         ensure_schema(conn)
 
         if args.dry_run:
@@ -874,18 +1076,29 @@ def main() -> None:
             updated = populate_artist_role_columns(conn)
             assigned = 0
             created = 0
+            display_overrides_loaded = 0
+            display_overrides_applied = 0
             if args.roles_only:
                 pass
-            elif args.force_rebuild_canonical:
-                rebuild_canonical_from_song_title_latest_artist(conn)
-                rebuild_canonical_song_table(conn)
-                rederive_markers(conn)
             else:
-                assigned, created = assign_missing_canonical_ids(conn)
-                refresh_canonical_song_table_preserving_ids(conn)
-                rederive_markers(conn)
+                display_overrides_loaded = load_canonical_song_display_overrides(
+                    conn, args.display_overrides
+                )
+                if args.force_rebuild_canonical:
+                    rebuild_canonical_from_song_title_latest_artist(conn)
+                    rebuild_canonical_song_table(conn)
+                    display_overrides_applied = apply_canonical_song_display_overrides(conn)
+                    rederive_markers(conn)
+                else:
+                    assigned, created = assign_missing_canonical_ids(conn)
+                    refresh_canonical_song_table_preserving_ids(conn)
+                    display_overrides_applied = apply_canonical_song_display_overrides(conn)
+                    rederive_markers(conn)
 
         print(f"Updated entry rows: {updated}")
+        if not args.roles_only:
+            print(f"Approved canonical display overrides loaded: {display_overrides_loaded}")
+            print(f"Approved canonical display overrides applied: {display_overrides_applied}")
         if args.roles_only:
             print("Canonical song tables were left unchanged.")
         elif args.force_rebuild_canonical:
